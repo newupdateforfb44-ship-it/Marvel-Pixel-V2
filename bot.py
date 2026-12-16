@@ -202,32 +202,33 @@ async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
     async with aiohttp.ClientSession() as session:
         for headers in auth_variants:
             try:
+                # BUILD FORM PROPERLY:
+                # - field name is "photo" (confirmed by 422: loc ['body','photo'])
+                # - sent as a real File part with filename + content_type
+                #   (required, otherwise the API doesn't recognize it as a file)
+                form = aiohttp.FormData()
+                form.add_field("id_gen", id_gen)
+                form.add_field("photo", photo_bytes,
+                               filename="photo.jpg",
+                               content_type="image/jpeg")
+                form.add_field("webhook", f"{WEBAPP_URL}/undress/result")
+
                 async with session.post(
                     url,
-                    data=aiohttp.FormData([
-                        ("id_gen", id_gen),
-                        # FIX: server expects the file field named "image", not "photo"
-                        # (revealed by server error: path '/image', "Expected kind 'File'")
-                        ("image", photo_bytes),
-                        ("webhook", f"{WEBAPP_URL}/undress/result"),
-                    ]),
+                    data=form,
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=120),
                 ) as resp:
-                    log.warning(f"🌐 API response: HTTP {resp.status} "
-                                f"| header: {list(headers)[0]} "
-                                f"| body: {str(await _peek_json(resp))[:300]}")
-
-                    # Read body (json or text)
                     try:
                         data = await resp.json()
                     except Exception:
                         data = {"status": "error", "message": await resp.text()}
-
-                    # Log again readable (in case peek consumed issue) — safe double-read avoided
                     log.warning(f"🌐 API response: HTTP {resp.status} "
                                 f"| header: {list(headers)[0]} "
                                 f"| body: {str(data)[:300]}")
+
+                    if resp.status in (401, 403):
+                        continue   # wrong auth style → try the next one
 
                     # Save for /debug
                     try:
@@ -235,14 +236,10 @@ async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
                     except Exception:
                         pass
 
-                    if resp.status in (401, 403):
-                        continue   # wrong auth style → try the next one
-
-                    # FIX: HTTP 200 + body status "error" is NOT a success!
+                    # HTTP 200 + body status "error" is NOT a success!
                     body_status = str(data.get("status", "")).lower()
                     success = (resp.status == 200
                                and body_status not in ("error", "failed"))
-
                     data["_http_status"] = resp.status
                     return success, data
             except Exception as e:
@@ -254,13 +251,6 @@ async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
         "message": "Auth failed with all header styles — check API_KEY",
         "_http_status": 401,
     }
-
-async def _peek_json(resp) -> str:
-    """Tiny helper that never crashes — returns '' after body is consumed."""
-    try:
-        return await resp.text()
-    except Exception:
-        return ""
 
 # ═════════════════════ WEBHOOK RESULT PARSING ═════════════════════
 
