@@ -8,6 +8,7 @@
 
 import asyncio
 import base64
+import html
 import json
 import logging
 import os
@@ -33,6 +34,7 @@ from aiogram.types import (
     Message, CallbackQuery,
     ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton,
+    BufferedInputFile,
 )
 from aiohttp import web
 
@@ -88,7 +90,14 @@ log = logging.getLogger("undressbot")
 
 bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp  = Dispatcher()
-r   = aioredis.from_url(REDIS_URL, decode_responses=True)
+r   = aioredis.from_url(
+    REDIS_URL,
+    decode_responses=True,
+    socket_timeout=10,           # any stalling Redis op fails in 10s
+    socket_connect_timeout=10,   # connecting to a dead Redis fails fast
+    health_check_interval=30,    # auto-detects dead connections
+    retry_on_timeout=1,
+)
 router = Router()
 dp.include_router(router)
 
@@ -208,15 +217,16 @@ async def refund_undress(uid: int):
     """Single refund routine — never counts as 'redeemed' so stats stay accurate."""
     await add_credits(uid, CREDITS_PER_UNDRESS, count_as_redeemed=False)
     await r.hincrby("stats", "total_spent", -CREDITS_PER_UNDRESS)
-    await r.hincrby("stats:photos_failed", 1)
+    await r.incr("stats:photos_failed")   # plain string counter — matches /debug reads
 
 async def _audit(text: str):
-    """Record what the webhook/server actually did — shown in /debug."""
+    """Record what the webhook/server actually did — shown in /debug.
+    HTML-escaped so error text can never break Telegram message parsing."""
     try:
         await r.set("debug:disposition",
-                    f"[{datetime.now().strftime('%H:%M:%S')}] {text}")
-    except Exception:
-        pass
+                    f"[{datetime.now().strftime('%H:%M:%S')}] {html.escape(text)}")
+    except Exception as e:
+        log.error(f"audit failed: {e}")
 
 # ═══════════════════════════ UNDRESS API ═══════════════════════════
 
@@ -330,8 +340,8 @@ def _decode_b64(s: str) -> bytes:
 def _parse_webhook_body(raw_bytes: bytes, ctype: str, query: dict) -> dict:
     """Parse JSON / urlencoded / multipart bodies. Boundary is sniffed from
     the BODY ITSELF as a fallback so a weird Content-Type can't break it.
-    (The provider sends multipart/form-data with WebKitFormBoundary parts —
-    confirmed via /debug payloads.)"""
+    (Confirmed via logs: the provider ALSO sends urlencoded sometimes —
+    both formats are handled.)"""
     if raw_bytes:
         # 1) JSON
         try:
@@ -408,7 +418,7 @@ async def undress_result_handler(request: web.Request) -> web.Response:
     # Atomic GETDEL — race with the sweeper is impossible
     raw_job = await r.getdel(f"job:{id_gen}") if id_gen else None
     if not raw_job:
-        await _audit(f"⚠️ NO JOB FOUND for id_gen={id_gen!r}")
+        await _audit(f"NO JOB FOUND for id_gen={id_gen!r}")
         log.warning(f"⚠️ No pending job found for webhook (id_gen={id_gen}).")
         return web.json_response({"ok": True})
 
@@ -429,7 +439,7 @@ async def undress_result_handler(request: web.Request) -> web.Response:
     try:
         if status in ("failed", "error") or (not b64 and not img_url):
             await refund_undress(user_id)
-            await _audit(f"❌ REFUNDED — no image | keys={list(data.keys())} "
+            await _audit(f"REFUNDED — no image | keys={list(data.keys())} "
                          f"| b64={'y' if b64 else 'n'} url={'y' if img_url else 'n'}")
             await cleanup_notice()
             await bot.send_message(
@@ -444,14 +454,16 @@ async def undress_result_handler(request: web.Request) -> web.Response:
                     img = _decode_b64(b64)
                 except Exception:
                     await refund_undress(user_id)
-                    await _audit("❌ REFUNDED — invalid base64 image")
+                    await _audit("REFUNDED — invalid base64 image")
                     await cleanup_notice()
                     await bot.send_message(
                         chat_id,
                         f"❌ <b>Result was corrupted</b> 😢\n"
                         f"Your <b>{CREDITS_PER_UNDRESS} credits were refunded</b>. 💎")
                     return web.json_response({"ok": True})
-                await bot.send_photo(chat_id, BytesIO(img),
+                # ★ FIX: BufferedInputFile — aiogram 3 rejects raw BytesIO
+                await bot.send_photo(chat_id,
+                                     BufferedInputFile(img, filename="result.jpg"),
                                      caption=caption, reply_markup=MAIN_KB)
             else:
                 async with aiohttp.ClientSession(headers={
@@ -459,7 +471,9 @@ async def undress_result_handler(request: web.Request) -> web.Response:
                 }) as s:
                     async with s.get(img_url, timeout=aiohttp.ClientTimeout(total=120)) as resp:
                         img_bytes = await resp.read()
-                await bot.send_photo(chat_id, BytesIO(img_bytes),
+                # ★ FIX: BufferedInputFile — aiogram 3 rejects raw BytesIO
+                await bot.send_photo(chat_id,
+                                     BufferedInputFile(img_bytes, filename="result.png"),
                                      caption=caption, reply_markup=MAIN_KB)
             await r.incr("stats:photos_done")
             await r.hincrby(f"user:{user_id}", "photos", 1)
@@ -467,7 +481,7 @@ async def undress_result_handler(request: web.Request) -> web.Response:
             await cleanup_notice()
     except Exception as e:
         log.error(f"Result delivery failed: {e}")
-        await _audit(f"❌ EXCEPTION: {e}")
+        await _audit(f"EXCEPTION: {e}")
         await refund_undress(user_id)
         await cleanup_notice()
         try:
@@ -550,6 +564,18 @@ async def cmd_help(msg: Message):
     )
     await msg.answer(text)
 
+@router.message(Command("ping"))
+async def cmd_ping(msg: Message):
+    """Redis-free sanity check + Redis health in one command."""
+    redis_ok = True
+    try:
+        await asyncio.wait_for(r.ping(), timeout=5)
+    except Exception:
+        redis_ok = False
+    await msg.answer(
+        f"🏓 pong\n"
+        f"Redis: {'✅ ok' if redis_ok else '❌ DOWN/TIMEOUT'}")
+
 # ---------- UNDRESS FLOW ----------
 
 @router.message(F.text == "📸 Undress Photo")
@@ -605,13 +631,12 @@ async def process_photo(msg: Message, state: FSMContext):
         http_status = resp.get("_http_status", "?")
         await notice.edit_text(
             f"❌ <b>API Error (HTTP {http_status})</b>\n"
-            f"<code>{str(resp.get('detail', resp.get('message', resp)))[:200]}</code>\n"
+            f"<code>{html.escape(str(resp.get('detail', resp.get('message', resp)))[:200])}</code>\n"
             "💎 Your credits were refunded."
         )
         return
 
-    # Save pending job — the job MUST exist in Redis before we return,
-    # so the webhook can never arrive "too early"
+    # Save pending job — must exist before the webhook can arrive
     await r.set(f"job:{id_gen}", json.dumps({
         "chat_id": msg.chat.id,
         "user_id": uid,
@@ -764,20 +789,20 @@ async def admin_panel(msg: Message, state: FSMContext):
 
 @router.message(Command("debug"))
 async def cmd_debug(msg: Message):
-    """Admin-only: full pipeline diagnostics."""
+    """Admin-only: full pipeline diagnostics (all output HTML-escaped)."""
     if msg.from_user.id != ADMIN_ID:
         return
-    disp    = await r.get("debug:disposition")
-    ctype   = await r.get("debug:last_ctype")
-    last_api = await r.get("debug:last_api")
+    disp      = await r.get("debug:disposition")
+    ctype     = await r.get("debug:last_ctype")
+    last_api  = await r.get("debug:last_api")
     last_hook = await r.get("debug:last_webhook")
-    pending = await r.zcard("jobs:pending")
+    pending   = await r.zcard("jobs:pending")
     await msg.answer(
         "🐞 <b>DEBUG INFO</b>\n\n"
-        f"🧭 LAST SERVER ACTION: <b>{disp or '(nothing yet — code may be OLD!)'}</b>\n"
-        f"📋 Webhook Content-Type: <code>{ctype or '(never received)'}</code>\n\n"
-        f"📤 Last API response:\n<code>{(last_api or '(none)')[:800]}</code>\n\n"
-        f"📥 Last webhook payload:\n<code>{(last_hook or '(none)')[:1200]}</code>\n\n"
+        f"🧭 LAST SERVER ACTION: <b>{html.escape(disp) if disp else '(nothing yet)'}</b>\n"
+        f"📋 Webhook Content-Type: <code>{html.escape(ctype) if ctype else '(never received)'}</code>\n\n"
+        f"📤 Last API response:\n<code>{html.escape(last_api or '(none)')[:800]}</code>\n\n"
+        f"📥 Last webhook payload:\n<code>{html.escape(last_hook or '(none)')[:1200]}</code>\n\n"
         f"⏳ Pending jobs: <b>{pending}</b>",
         disable_web_page_preview=True,
     )
@@ -785,26 +810,33 @@ async def cmd_debug(msg: Message):
 @router.message(Command("testcb"))
 async def cmd_testcb(msg: Message):
     """Admin-only self-test: simulate the provider's webhook end-to-end.
-    Creates a fake job, POSTs the EXACT multipart format the provider
-    sends to our own endpoint, and reports what the server did with it."""
+    Reports progress step-by-step so any hang is immediately visible."""
     if msg.from_user.id != ADMIN_ID:
         return
     id_gen = uuid.uuid4().hex
-    notice = await msg.answer("🧪 Running webhook self-test…")
-    await r.set(f"job:{id_gen}", json.dumps({
-        "chat_id": msg.chat.id,
-        "user_id": msg.from_user.id,
-        "notice_id": notice.message_id,
-        "ts": int(time.time()),
-    }), ex=3600)
-    await r.zadd("jobs:pending", {id_gen: int(time.time())})
+    notice = await msg.answer("🧪 Self-test: 1/4 sent message…")
 
-    form = aiohttp.FormData()
+    # 2 — save job to Redis
+    try:
+        await r.set(f"job:{id_gen}", json.dumps({
+            "chat_id": msg.chat.id,
+            "user_id": msg.from_user.id,
+            "notice_id": notice.message_id,
+            "ts": int(time.time()),
+        }), ex=3600)
+        await r.zadd("jobs:pending", {id_gen: int(time.time())})
+        await notice.edit_text("🧪 Self-test: 2/4 job saved in Redis…")
+    except Exception as e:
+        await notice.edit_text(f"🧪 ❌ Redis write failed: <code>{html.escape(str(e))}</code>")
+        return
+
+    # 3 — POST the provider-style payload to ourselves
+    forctype = aiohttp.FormData()
+    form = forctype
     form.add_field("webhook", result_webhook_url())
     form.add_field("id_gen", id_gen)
     form.add_field("image_url", "https://picsum.photos/600")
     form.add_field("expires_at", "2099-01-01T00:00:00Z")
-
     err, code = None, None
     try:
         async with aiohttp.ClientSession() as s:
@@ -812,21 +844,26 @@ async def cmd_testcb(msg: Message):
                              timeout=aiohttp.ClientTimeout(total=90)) as resp:
                 await resp.read()
                 code = resp.status
+        await notice.edit_text("🧪 Self-test: 3/4 webhook POST returned…")
     except Exception as e:
         err = e
 
-    await asyncio.sleep(2)  # give the webhook handler a moment to finish
-    result = await r.get("debug:disposition")
+    # 4 — read back what the server did
+    await asyncio.sleep(2)
+    try:
+        result = await r.get("debug:disposition")
+    except Exception as e:
+        result = f"(Redis read failed: {html.escape(str(e))})"
+
     if err:
-        await notice.edit_text(f"🧪 Test POST itself failed: <code>{err}</code>")
+        await notice.edit_text(f"🧪 Self-test 3/4 failed: <code>{html.escape(str(err))}</code>")
     else:
         await msg.answer(
             f"🧪 <b>Self-test complete.</b>\n"
-            f"HTTP status of test POST: <b>{code}</b>\n"
-            f"🧭 Server disposition: <b>{result or '(none!)'}</b>\n\n"
-            "• Random photo arrived above → pipeline works end-to-end; "
-            "a real-photo failure means the provider hits a stale instance.\n"
-            "• 'REFUNDED — no image' → parser issue with that payload.\n"
+            f"HTTP of POST: <b>{code}</b>\n"
+            f"🧭 Disposition: <b>{html.escape(result) if result else '(none!)'}</b>\n\n"
+            "• Random photo arrived above → pipeline works end-to-end.\n"
+            "• 'REFUNDED' → parser issue with that payload.\n"
             "• 'NO JOB FOUND' → Redis/job-save race.\n"
             "• Nothing → old code still deployed.")
 
