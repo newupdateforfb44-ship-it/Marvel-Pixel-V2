@@ -3,8 +3,6 @@
 ║            ULTIMATE UNDRESS TELEGRAM BOT             ║
 ║  Credits: 8 per activation code = 4 undresses        ║
 ║  Admin Panel • Unique Codes • Web Store Ready         ║
-║  + Webhook debugging, flexible result parsing,        ║
-║    auto-refund sweeper, /debug command                ║
 ╚══════════════════════════════════════════════════════╝
 """
 
@@ -62,7 +60,7 @@ JOB_TIMEOUT_SECONDS = 600   # auto-refund if no result after 10 minutes
 # ─── Activation codes ───
 CODE_PREFIX   = "MVP-"
 CODE_LEN      = 11
-CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no 0/O/1/I confusion
 CODE_REGEX    = re.compile(rf"^{CODE_PREFIX}[A-Z0-9]{{{CODE_LEN}}}$")
 
 logging.basicConfig(
@@ -86,8 +84,8 @@ class UserFSM(StatesGroup):
     waiting_code  = State()
 
 class AdminFSM(StatesGroup):
-    gen_credits   = State()
-    gen_amount    = State()
+    gen_credits   = State()   # credits per code
+    gen_amount    = State()   # how many codes
     check_code    = State()
     add_user_id   = State()
     add_amount    = State()
@@ -156,6 +154,7 @@ def normalize_code(text: str) -> str:
     return text.strip().upper().replace(" ", "")
 
 async def generate_unique_code() -> str:
+    """Generate MVP-XXXXXXXXXXX guaranteed NEVER repeated (checked in Redis forever)."""
     while True:
         code = CODE_PREFIX + "".join(random.choices(CODE_ALPHABET, k=CODE_LEN))
         if not await r.sismember("codes:all", code):
@@ -178,11 +177,12 @@ async def add_credits(uid: int, amount: int):
 # ═══════════════════════════ UNDRESS API ═══════════════════════════
 
 def clean_api_key(key: str) -> str:
-    """Strip whitespace and remove ANY non-ASCII/invisible Unicode characters."""
+    """Strip whitespace and remove ANY non-ASCII/invisible Unicode characters.
+    Protects against copy-protection Unicode in provider messages."""
     return "".join(
         ch for ch in (key or "").strip()
-        if unicodedata.category(ch)[0] != "C"
-        and ord(ch) < 128
+        if unicodedata.category(ch)[0] != "C"   # removes control/invisible chars
+        and ord(ch) < 128                        # keeps plain ASCII only
     )
 
 async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
@@ -191,12 +191,12 @@ async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
     log.info(f"🌐 Undress API → POST {url} | key starts: {key[:15]}… "
              f"(length={len(key)})")
 
-    # Try ALL common auth header styles — first that works wins
+    # Try ALL common auth header styles — the first one that works wins
     auth_variants = [
         {"Authorization": f"Bearer {key}"},
         {"X-API-Key": key},
         {"api-key": key},
-        {"Authorization": key},
+        {"Authorization": key},        # raw token, no prefix
     ]
 
     async with aiohttp.ClientSession() as session:
@@ -206,35 +206,61 @@ async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
                     url,
                     data=aiohttp.FormData([
                         ("id_gen", id_gen),
-                        ("photo", photo_bytes),
+                        # FIX: server expects the file field named "image", not "photo"
+                        # (revealed by server error: path '/image', "Expected kind 'File'")
+                        ("image", photo_bytes),
                         ("webhook", f"{WEBAPP_URL}/undress/result"),
                     ]),
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=120),
                 ) as resp:
+                    log.warning(f"🌐 API response: HTTP {resp.status} "
+                                f"| header: {list(headers)[0]} "
+                                f"| body: {str(await _peek_json(resp))[:300]}")
+
+                    # Read body (json or text)
                     try:
                         data = await resp.json()
                     except Exception:
                         data = {"status": "error", "message": await resp.text()}
+
+                    # Log again readable (in case peek consumed issue) — safe double-read avoided
                     log.warning(f"🌐 API response: HTTP {resp.status} "
                                 f"| header: {list(headers)[0]} "
                                 f"| body: {str(data)[:300]}")
 
-                    if resp.status in (401, 403):
-                        continue   # wrong auth style → try the next one
-                    data["_http_status"] = resp.status
                     # Save for /debug
                     try:
                         await r.set("debug:last_api", str(data)[:4000], ex=86400)
                     except Exception:
                         pass
-                    return resp.status == 200, data
+
+                    if resp.status in (401, 403):
+                        continue   # wrong auth style → try the next one
+
+                    # FIX: HTTP 200 + body status "error" is NOT a success!
+                    body_status = str(data.get("status", "")).lower()
+                    success = (resp.status == 200
+                               and body_status not in ("error", "failed"))
+
+                    data["_http_status"] = resp.status
+                    return success, data
             except Exception as e:
                 log.error(f"🌐 Request failed with {list(headers)[0]}: {e}")
 
     log.error("🚨 All auth header variants failed — check API_KEY!")
-    return False, {"status": "error", "message": "Auth failed (401/403)",
-                  "_http_status": 401}
+    return False, {
+        "status": "error",
+        "message": "Auth failed with all header styles — check API_KEY",
+        "_http_status": 401,
+    }
+
+async def _peek_json(resp) -> str:
+    """Tiny helper that never crashes — returns '' after body is consumed."""
+    try:
+        return await resp.text()
+    except Exception:
+        return ""
 
 # ═════════════════════ WEBHOOK RESULT PARSING ═════════════════════
 
@@ -374,7 +400,7 @@ async def undress_result_handler(request: web.Request) -> web.Response:
 
 async def job_sweeper():
     """Every minute: refund any job older than JOB_TIMEOUT_SECONDS."""
-    log.info("⏰ Job sweeper started (auto-refund after "
+    log.info(f"⏰ Job sweeper started (auto-refund after "
              f"{JOB_TIMEOUT_SECONDS // 60} min)")
     while True:
         try:
@@ -558,11 +584,12 @@ async def redeem_btn(cb: CallbackQuery, state: FSMContext):
 async def redeem_code(msg: Message, state: FSMContext):
     await state.clear()
     raw = msg.text.strip()
-    if raw.lower().startswith("/redeem"):
+    if raw.lower().startswith("/redeem"):     # allow "/redeem CODE" too
         raw = raw[7:]
     await do_redeem(msg, normalize_code(raw))
 
 async def do_redeem(msg: Message, code: str):
+    """Shared redemption logic — also used by direct-typed codes in chat."""
     uid = msg.from_user.id
 
     if not CODE_REGEX.match(code):
@@ -590,7 +617,7 @@ async def do_redeem(msg: Message, code: str):
         "used_by": str(uid),
         "used_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
     })
-    await r.sadd("codes:used", code)
+    await r.sadd("codes:used", code)   # track redemptions for accurate admin stats
     await add_credits(uid, credits)
     user = await get_user(uid)
 
@@ -604,6 +631,7 @@ async def do_redeem(msg: Message, code: str):
         reply_markup=MAIN_KB,
     )
 
+    # Notify admin of redemption
     try:
         await bot.send_message(ADMIN_ID,
             f"🔑 <b>Code redeemed</b>\n<code>{code}</code> ({credits} 💎)\n"
@@ -829,7 +857,7 @@ async def admin_broadcast(msg: Message, state: FSMContext):
             sent += 1
         except Exception:
             failed += 1
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.05)  # flood-safe
 
     await status.edit_text(f"📢 <b>Broadcast done!</b>\n✅ Sent: {sent} | ❌ Failed: {failed}")
 
@@ -842,8 +870,9 @@ async def cancel(msg: Message, state: FSMContext):
 
 @router.message(F.text)
 async def fallback(msg: Message, state: FSMContext):
+    """Users can type their activation code directly in chat, or /redeem CODE."""
     raw = msg.text.strip()
-    if raw.lower().startswith("/redeem"):
+    if raw.lower().startswith("/redeem"):        # handle "/redeem CODE"
         raw = raw[7:]
     code = normalize_code(raw)
     if CODE_REGEX.match(code):
