@@ -3,6 +3,8 @@
 ║            ULTIMATE UNDRESS TELEGRAM BOT             ║
 ║  Credits: 8 per activation code = 4 undresses        ║
 ║  Admin Panel • Unique Codes • Web Store Ready         ║
+║  + Webhook debugging, flexible result parsing,        ║
+║    auto-refund sweeper, /debug command                ║
 ╚══════════════════════════════════════════════════════╝
 """
 
@@ -50,14 +52,17 @@ WEBAPP_URL    = (os.getenv("WEBAPP_URL") or "").rstrip("/")
 PORT          = int(os.getenv("PORT", 8080))
 
 # ─── Economy ───
-CREDITS_PER_UNDRESS   = 2                        # cost of 1 undress
-UNDRESSES_PER_CODE    = 4                        # what a code gives
+CREDITS_PER_UNDRESS   = 2
+UNDRESSES_PER_CODE    = 4
 CREDITS_PER_CODE      = CREDITS_PER_UNDRESS * UNDRESSES_PER_CODE  # 8
+
+# ─── Job sweeper ───
+JOB_TIMEOUT_SECONDS = 600   # auto-refund if no result after 10 minutes
 
 # ─── Activation codes ───
 CODE_PREFIX   = "MVP-"
 CODE_LEN      = 11
-CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no 0/O/1/I confusion
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_REGEX    = re.compile(rf"^{CODE_PREFIX}[A-Z0-9]{{{CODE_LEN}}}$")
 
 logging.basicConfig(
@@ -81,8 +86,8 @@ class UserFSM(StatesGroup):
     waiting_code  = State()
 
 class AdminFSM(StatesGroup):
-    gen_credits   = State()   # credits per code
-    gen_amount    = State()   # how many codes
+    gen_credits   = State()
+    gen_amount    = State()
     check_code    = State()
     add_user_id   = State()
     add_amount    = State()
@@ -151,7 +156,6 @@ def normalize_code(text: str) -> str:
     return text.strip().upper().replace(" ", "")
 
 async def generate_unique_code() -> str:
-    """Generate MVP-XXXXXXXXXXX guaranteed NEVER repeated (checked in Redis forever)."""
     while True:
         code = CODE_PREFIX + "".join(random.choices(CODE_ALPHABET, k=CODE_LEN))
         if not await r.sismember("codes:all", code):
@@ -174,12 +178,11 @@ async def add_credits(uid: int, amount: int):
 # ═══════════════════════════ UNDRESS API ═══════════════════════════
 
 def clean_api_key(key: str) -> str:
-    """Strip whitespace and remove ANY non-ASCII/invisible Unicode characters.
-    Protects against copy-protection Unicode in provider messages."""
+    """Strip whitespace and remove ANY non-ASCII/invisible Unicode characters."""
     return "".join(
         ch for ch in (key or "").strip()
-        if unicodedata.category(ch)[0] != "C"   # removes control/invisible chars
-        and ord(ch) < 128                        # keeps plain ASCII only
+        if unicodedata.category(ch)[0] != "C"
+        and ord(ch) < 128
     )
 
 async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
@@ -188,17 +191,12 @@ async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
     log.info(f"🌐 Undress API → POST {url} | key starts: {key[:15]}… "
              f"(length={len(key)})")
 
-    form = aiohttp.FormData()
-    form.add_field("id_gen", id_gen)
-    form.add_field("photo", photo_bytes, filename="photo.jpg", content_type="image/jpeg")
-    form.add_field("webhook", f"{WEBAPP_URL}/undress/result")
-
-    # Try ALL common auth header styles — the first one that works wins
+    # Try ALL common auth header styles — first that works wins
     auth_variants = [
         {"Authorization": f"Bearer {key}"},
         {"X-API-Key": key},
         {"api-key": key},
-        {"Authorization": key},        # raw token, no prefix
+        {"Authorization": key},
     ]
 
     async with aiohttp.ClientSession() as session:
@@ -214,27 +212,199 @@ async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=120),
                 ) as resp:
-                    log.warning(f"🌐 API response: HTTP {resp.status} "
-                                f"| header tried: {list(headers)[0]}")
                     try:
                         data = await resp.json()
                     except Exception:
                         data = {"status": "error", "message": await resp.text()}
+                    log.warning(f"🌐 API response: HTTP {resp.status} "
+                                f"| header: {list(headers)[0]} "
+                                f"| body: {str(data)[:300]}")
 
                     if resp.status in (401, 403):
                         continue   # wrong auth style → try the next one
                     data["_http_status"] = resp.status
-                    data["_auth_style"] = list(headers)[0]
+                    # Save for /debug
+                    try:
+                        await r.set("debug:last_api", str(data)[:4000], ex=86400)
+                    except Exception:
+                        pass
                     return resp.status == 200, data
             except Exception as e:
                 log.error(f"🌐 Request failed with {list(headers)[0]}: {e}")
 
-    log.error("🚨 All auth header variants failed (401/403) — check API_KEY!")
-    return False, {
-        "status": "error",
-        "message": "Auth failed with all header styles — check API_KEY",
-        "_http_status": 401,
-    }
+    log.error("🚨 All auth header variants failed — check API_KEY!")
+    return False, {"status": "error", "message": "Auth failed (401/403)",
+                  "_http_status": 401}
+
+# ═════════════════════ WEBHOOK RESULT PARSING ═════════════════════
+
+def _extract_result(data) -> tuple:
+    """Recursively find (base64_image, image_url) in ANY payload structure.
+    Returns ("", "") if nothing image-like is found."""
+    if isinstance(data, str):
+        s = data.strip()
+        if s.startswith("http") and any(
+                t in s.lower() for t in (".jpg", ".png", ".jpeg", ".webp",
+                                          "photo", "image", "result")):
+            return "", s
+        if len(s) > 500 and re.fullmatch(r"[A-Za-z0-9+/=\s]+", s[:2000] or ""):
+            return s, ""
+        return "", ""
+    if isinstance(data, list):
+        for item in data:
+            b, u = _extract_result(item)
+            if b or u:
+                return b, u
+        return "", ""
+    if isinstance(data, dict):
+        # 1) check promising keys first
+        for k in ("image", "result", "photo", "photo_url", "image_url",
+                  "url", "result_url", "output", "output_url", "data",
+                  "image_b64", "photo_b64"):
+            if k in data:
+                b, u = _extract_result(data[k])
+                if b or u:
+                    return b, u
+        # 2) then scan everything
+        for v in data.values():
+            b, u = _extract_result(v)
+            if b or u:
+                return b, u
+    return "", ""
+
+def _decode_b64(s: str) -> bytes:
+    """Handle data-URI prefixes and whitespace in base64."""
+    if "," in s[:100] and s.strip().startswith("data:"):
+        s = s.split(",", 1)[1]
+    return base64.b64decode("".join(s.split()))
+
+async def undress_result_handler(request: web.Request) -> web.Response:
+    # ── Grab RAW body first — for logging & debugging ──
+    try:
+        raw_text = await request.text()
+    except Exception:
+        raw_text = ""
+    log.info(f"📥 WEBHOOK RAW PAYLOAD: {raw_text[:1500]}")
+    try:
+        await r.set("debug:last_webhook", raw_text[:4000] or "(empty body)",
+                    ex=86400 * 7)
+    except Exception:
+        pass
+
+    # ── Parse as JSON, or form-data, or query params ──
+    data = {}
+    if raw_text:
+        try:
+            data = json.loads(raw_text)
+        except Exception:
+            try:
+                post = await request.post()
+                data = {k: v for k, v in post.items()}
+            except Exception:
+                data = dict(request.query)
+    else:
+        data = dict(request.query)
+
+    if not isinstance(data, dict):
+        data = {"payload": data}
+
+    # ── Find our job: try known keys, then scan ALL values ──
+    id_gen = (data.get("id_gen") or data.get("id") or
+              data.get("request_id") or data.get("gen_id") or "")
+
+    if not id_gen:
+        pending = await r.zrange("jobs:pending", 0, -1)
+        flat = raw_text or json.dumps(data)
+        for pid in pending:
+            if pid in flat:
+                id_gen = pid
+                break
+
+    log.info(f"📥 Webhook matched job: {id_gen!r}")
+
+    raw_job = await r.get(f"job:{id_gen}") if id_gen else None
+    if not raw_job:
+        log.warning(f"⚠️ No pending job found for webhook (id_gen={id_gen}). "
+                    "Result could not be delivered!")
+        return web.json_response({"ok": True})
+
+    job = json.loads(raw_job)
+    chat_id, user_id = job["chat_id"], job["user_id"]
+    await r.delete(f"job:{id_gen}")
+    await r.zrem("jobs:pending", id_gen)
+
+    # ── Extract the image from ANY structure ──
+    b64, img_url = _extract_result(data)
+    status = str(data.get("status", "")).lower()
+
+    try:
+        if status in ("failed", "error") or (not b64 and not img_url):
+            await add_credits(user_id, CREDITS_PER_UNDRESS)
+            await r.hincrby("stats", "total_spent", -CREDITS_PER_UNDRESS)
+            await r.incr("stats:photos_failed")
+            await bot.send_message(
+                chat_id,
+                f"❌ <b>Undressing failed</b> 😢\n"
+                f"Your <b>{CREDITS_PER_UNDRESS} credits were refunded</b>. 💎")
+        else:
+            caption = ("✨ <b>Here is your result!</b> 😏\n\n"
+                       "Send more photos anytime — press 📸 Undress Photo.")
+            if b64:
+                await bot.send_photo(chat_id, BytesIO(_decode_b64(b64)),
+                                     caption=caption, reply_markup=MAIN_KB)
+            else:
+                async with aiohttp.ClientSession() as s:
+                    async with s.get(img_url, timeout=120) as resp:
+                        img_bytes = await resp.read()
+                await bot.send_photo(chat_id, BytesIO(img_bytes),
+                                     caption=caption, reply_markup=MAIN_KB)
+            await r.incr("stats:photos_done")
+    except Exception as e:
+        log.error(f"Result delivery failed: {e}")
+        await add_credits(user_id, CREDITS_PER_UNDRESS)
+        await r.hincrby("stats", "total_spent", -CREDITS_PER_UNDRESS)
+        try:
+            await bot.send_message(chat_id, "❌ Delivery error — credits refunded. 💎")
+        except Exception:
+            pass
+
+    return web.json_response({"ok": True})
+
+# ═════════════════ JOB TIMEOUT SWEEPER (auto-refund) ═════════════════
+
+async def job_sweeper():
+    """Every minute: refund any job older than JOB_TIMEOUT_SECONDS."""
+    log.info("⏰ Job sweeper started (auto-refund after "
+             f"{JOB_TIMEOUT_SECONDS // 60} min)")
+    while True:
+        try:
+            cutoff = int(time.time()) - JOB_TIMEOUT_SECONDS
+            expired = await r.zrangebyscore("jobs:pending", 0, cutoff)
+            for id_gen in expired:
+                raw_job = await r.get(f"job:{id_gen}")
+                await r.zrem("jobs:pending", id_gen)
+                if not raw_job:
+                    continue
+                await r.delete(f"job:{id_gen}")
+                job = json.loads(raw_job)
+
+                # Refund
+                await add_credits(job["user_id"], CREDITS_PER_UNDRESS)
+                await r.hincrby("stats", "total_spent", -CREDITS_PER_UNDRESS)
+                await r.incr("stats:photos_failed")
+                log.warning(f"⏰ Job {id_gen} timed out — refunded user "
+                            f"{job['user_id']}")
+                try:
+                    await bot.send_message(
+                        job["chat_id"],
+                        "⏳ <b>Your photo took too long to process</b> 😢\n"
+                        f"Your <b>{CREDITS_PER_UNDRESS} credits were automatically "
+                        "refunded</b>. 💎\nPlease try again!")
+                except Exception:
+                    pass
+        except Exception as e:
+            log.error(f"Sweeper error: {e}")
+        await asyncio.sleep(60)
 
 # ═══════════════════════════ USER PANEL ═══════════════════════════
 
@@ -260,7 +430,8 @@ async def cmd_help(msg: Message):
         "ℹ️ <b>How to use this bot</b>\n\n"
         "1️⃣ Press <b>📸 Undress Photo</b>\n"
         "2️⃣ Send any photo (clear, full-body works best)\n"
-        "3️⃣ Wait 10–60 seconds — result arrives here!\n\n"
+        "3️⃣ Wait up to 10 minutes — result arrives here!\n"
+        "   (auto-refund if it takes too long)\n\n"
         f"💵 <b>Credits:</b>\n"
         f"• 1 undress = <b>{CREDITS_PER_UNDRESS} credits</b>\n"
         f"• 1 activation code = <b>{CREDITS_PER_CODE} credits</b> "
@@ -333,18 +504,21 @@ async def process_photo(msg: Message, state: FSMContext):
         )
         return
 
-    # Save pending job for the webhook (result arrives later)
+    # Save pending job — track it for the sweeper
     await r.set(f"job:{id_gen}", json.dumps({
         "chat_id": msg.chat.id,
         "user_id": uid,
         "notice_id": notice.message_id,
         "ts": int(time.time()),
-    }), ex=3600)
+    }), ex=7200)
+    await r.zadd("jobs:pending", {id_gen: int(time.time())})
     await r.hincrby(f"user:{uid}", "photos", 1)
 
     await notice.edit_text(
         "✅ Photo accepted!\n🪄 Undressing in progress…\n"
-        "⏳ Your result will arrive here shortly."
+        "⏳ Your result will arrive here shortly.\n"
+        f"<i>(If it takes longer than {JOB_TIMEOUT_SECONDS // 60} minutes, "
+        "your credits will be auto-refunded.)</i>"
     )
     await state.clear()
 
@@ -384,12 +558,11 @@ async def redeem_btn(cb: CallbackQuery, state: FSMContext):
 async def redeem_code(msg: Message, state: FSMContext):
     await state.clear()
     raw = msg.text.strip()
-    if raw.lower().startswith("/redeem"):     # allow "/redeem CODE" too
+    if raw.lower().startswith("/redeem"):
         raw = raw[7:]
     await do_redeem(msg, normalize_code(raw))
 
 async def do_redeem(msg: Message, code: str):
-    """Shared redemption logic — also used by direct-typed codes in chat."""
     uid = msg.from_user.id
 
     if not CODE_REGEX.match(code):
@@ -417,7 +590,7 @@ async def do_redeem(msg: Message, code: str):
         "used_by": str(uid),
         "used_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
     })
-    await r.sadd("codes:used", code)   # track redemptions for accurate admin stats
+    await r.sadd("codes:used", code)
     await add_credits(uid, credits)
     user = await get_user(uid)
 
@@ -431,7 +604,6 @@ async def do_redeem(msg: Message, code: str):
         reply_markup=MAIN_KB,
     )
 
-    # Notify admin of redemption
     try:
         await bot.send_message(ADMIN_ID,
             f"🔑 <b>Code redeemed</b>\n<code>{code}</code> ({credits} 💎)\n"
@@ -463,6 +635,23 @@ async def admin_panel(msg: Message, state: FSMContext):
         return
     await state.clear()
     await msg.answer("🛡 <b>Admin Control Panel</b>\nSelect an action:", reply_markup=admin_kb())
+
+@router.message(Command("debug"))
+async def cmd_debug(msg: Message):
+    """Admin-only: show last API response, last webhook payload, pending jobs."""
+    if msg.from_user.id != ADMIN_ID:
+        return
+    last_api = await r.get("debug:last_api")
+    last_hook = await r.get("debug:last_webhook")
+    pending = await r.zcard("jobs:pending")
+    await msg.answer(
+        "🐞 <b>DEBUG INFO</b>\n\n"
+        f"🌐 WEBAPP_URL in use:\n<code>{WEBAPP_URL}</code>\n\n"
+        f"📤 Last API response:\n<code>{(last_api or '(none yet)')[:1500]}</code>\n\n"
+        f"📥 Last webhook payload:\n<code>{(last_hook or '(none — webhook was NEVER called!)')[:1500]}</code>\n\n"
+        f"⏳ Pending jobs: <b>{pending}</b>",
+        disable_web_page_preview=True,
+    )
 
 @router.callback_query(F.data.startswith("adm:"))
 async def admin_actions(cb: CallbackQuery, state: FSMContext):
@@ -640,7 +829,7 @@ async def admin_broadcast(msg: Message, state: FSMContext):
             sent += 1
         except Exception:
             failed += 1
-        await asyncio.sleep(0.05)  # flood-safe
+        await asyncio.sleep(0.05)
 
     await status.edit_text(f"📢 <b>Broadcast done!</b>\n✅ Sent: {sent} | ❌ Failed: {failed}")
 
@@ -653,9 +842,8 @@ async def cancel(msg: Message, state: FSMContext):
 
 @router.message(F.text)
 async def fallback(msg: Message, state: FSMContext):
-    """Users can type their activation code directly in chat, or /redeem CODE."""
     raw = msg.text.strip()
-    if raw.lower().startswith("/redeem"):        # handle "/redeem CODE"
+    if raw.lower().startswith("/redeem"):
         raw = raw[7:]
     code = normalize_code(raw)
     if CODE_REGEX.match(code):
@@ -668,59 +856,11 @@ async def fallback(msg: Message, state: FSMContext):
             f"(<code>{CODE_PREFIX}XXXXXXXXXXX</code>)."
         )
 
-# ═══════════════════════════ WEBHOOK SERVER (API result receiver) ═══════════════════════════
-
-async def undress_result_handler(request: web.Request) -> web.Response:
-    try:
-        data = await request.json()
-    except Exception:
-        data = {}
-    log.info(f"📥 Undress webhook: {str(data)[:300]}")
-
-    id_gen = data.get("id_gen") or data.get("id") or ""
-    status  = str(data.get("status", "")).lower()
-
-    raw = await r.get(f"job:{id_gen}")
-    if not raw:
-        log.warning(f"No pending job for id_gen={id_gen}")
-        return web.json_response({"ok": True})
-
-    job = json.loads(raw)
-    chat_id, user_id = job["chat_id"], job["user_id"]
-    await r.delete(f"job:{id_gen}")
-
-    image_b64 = data.get("image") or data.get("result") or data.get("photo") or ""
-    image_url = data.get("url") or data.get("image_url") or data.get("result_url") or ""
-
-    try:
-        if status in ("failed", "error") or (not image_b64 and not image_url):
-            # Refund on failure
-            await add_credits(user_id, CREDITS_PER_UNDRESS)
-            await r.hincrby("stats", "total_spent", -CREDITS_PER_UNDRESS)
-            await r.incr("stats:photos_failed")
-            await bot.send_message(chat_id,
-                f"❌ <b>Undressing failed</b> 😢\n"
-                f"Your <b>{CREDITS_PER_UNDRESS} credits were refunded</b>. 💎")
-        else:
-            caption = "✨ <b>Here is your result!</b> 😏\n\nSend more photos anytime — press 📸 Undress Photo."
-            if image_b64:
-                img_bytes = base64.b64decode(image_b64)
-                await bot.send_photo(chat_id, BytesIO(img_bytes), caption=caption,
-                                     reply_markup=MAIN_KB)
-            else:
-                await bot.send_photo(chat_id, image_url, caption=caption,
-                                     reply_markup=MAIN_KB)
-            await r.incr("stats:photos_done")
-    except Exception as e:
-        log.error(f"Result delivery failed: {e}")
-        await bot.send_message(chat_id, "❌ Delivery error. Contact support.")
-
-    return web.json_response({"ok": True})
+# ═══════════════════════════ MAIN ═══════════════════════════
 
 async def health(request):
-    return web.json_response({"status": "alive"})
-
-# ═══════════════════════════ MAIN ═══════════════════════════
+    return web.json_response({"status": "alive",
+                              "webhook_url": f"{WEBAPP_URL}/undress/result"})
 
 async def main():
     try:
@@ -738,7 +878,11 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    log.info(f"🌐 Result webhook server listening on :{PORT}")
+    log.info(f"🌐 Result webhook server listening on :{PORT} "
+             f"| public: {WEBAPP_URL}/undress/result")
+
+    # Auto-refund sweeper
+    asyncio.create_task(job_sweeper())
 
     await bot.delete_webhook(drop_pending_updates=True)
     log.info("🤖 Bot polling started…")
