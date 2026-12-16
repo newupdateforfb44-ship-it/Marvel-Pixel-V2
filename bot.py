@@ -52,14 +52,12 @@ ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "")
 WEBAPP_URL    = (os.getenv("WEBAPP_URL") or "").rstrip("/")
 PORT          = int(os.getenv("PORT", 8080))
 
-# Optional secret token for the result webhook
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 
 def result_webhook_url() -> str:
     path = "/undress/result" + (f"/{WEBHOOK_SECRET}" if WEBHOOK_SECRET else "")
     return f"{WEBAPP_URL}{path}"
 
-# Fail fast on missing required env vars
 for _var in ("BOT_TOKEN", "ADMIN_ID", "API_BASE_URL", "API_KEY", "REDIS_URL"):
     if not os.getenv(_var):
         raise SystemExit(f"❌ Missing required env var: {_var}")
@@ -72,13 +70,15 @@ UNDRESSES_PER_CODE    = 4
 CREDITS_PER_CODE      = CREDITS_PER_UNDRESS * UNDRESSES_PER_CODE  # 8
 
 # ─── Job sweeper ───
-JOB_TIMEOUT_SECONDS = 600   # auto-refund if no result after 10 minutes
+JOB_TIMEOUT_SECONDS = 600   # silent safety net — NOT mentioned to users anymore
 
 # ─── Activation codes ───
 CODE_PREFIX   = "MVP-"
 CODE_LEN      = 11
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no 0/O/1/I confusion
 CODE_REGEX    = re.compile(rf"^{CODE_PREFIX}[A-Z0-9]{{{CODE_LEN}}}$")
+
+CANCEL_TEXT = "❌ Cancel"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -93,15 +93,21 @@ dp  = Dispatcher()
 r   = aioredis.from_url(
     REDIS_URL,
     decode_responses=True,
-    socket_timeout=10,           # any stalling Redis op fails in 10s
-    socket_connect_timeout=10,   # connecting to a dead Redis fails fast
-    health_check_interval=30,    # auto-detects dead connections
+    socket_timeout=10,
+    socket_connect_timeout=10,
+    health_check_interval=30,
     retry_on_timeout=1,
 )
 router = Router()
 dp.include_router(router)
 
-# Atomic code redemption — a code can NEVER be redeemed twice
+# ─── SECURITY ─────────────────────────────────────────────────────
+# Credits can ONLY enter a user's account through:
+#   1) Redeeming a REAL activation code (atomic Lua script below —
+#      a code exists only if YOU generated it, and can be used exactly once)
+#   2) YOU (admin) transferring credits via the panel
+# There is no other handler in this bot that writes a positive credit
+# delta. Users typing codes / messages can never create credits.
 _REDEEM_LUA = """
 local used = redis.call('HGET', KEYS[1], 'used')
 if used == '1' then return -1 end
@@ -122,8 +128,8 @@ class UserFSM(StatesGroup):
     waiting_code  = State()
 
 class AdminFSM(StatesGroup):
-    gen_credits   = State()   # credits per code
-    gen_amount    = State()   # how many codes
+    gen_credits   = State()
+    gen_amount    = State()
     check_code    = State()
     add_user_id   = State()
     add_amount    = State()
@@ -142,7 +148,7 @@ MAIN_KB = ReplyKeyboardMarkup(
 )
 
 CANCEL_KB = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text="❌ Cancel")]],
+    keyboard=[[KeyboardButton(text=CANCEL_TEXT)]],
     resize_keyboard=True,
 )
 
@@ -157,13 +163,15 @@ def recharge_kb() -> InlineKeyboardMarkup:
 
 def admin_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📊 Total Users & Stats",       callback_data="adm:stats")],
-        [InlineKeyboardButton(text="➕ Generate Activation Codes", callback_data="adm:gen")],
-        [InlineKeyboardButton(text="💰 Quick-Gen 8-Credit Code",  callback_data="adm:quickgen")],
-        [InlineKeyboardButton(text="🔍 Check a Code",             callback_data="adm:check")],
-        [InlineKeyboardButton(text="📈 Credit Usage",             callback_data="adm:usage")],
-        [InlineKeyboardButton(text="💳 Add Credits to User",      callback_data="adm:add")],
-        [InlineKeyboardButton(text="📢 Broadcast Message",        callback_data="adm:broadcast")],
+        [InlineKeyboardButton(text="📊 Dashboard",     callback_data="adm:stats"),
+         InlineKeyboardButton(text="📈 Usage Report", callback_data="adm:usage")],
+        [InlineKeyboardButton(text="➕ Generate Codes", callback_data="adm:gen"),
+         InlineKeyboardButton(text="⚡ Quick 8💎 Code", callback_data="adm:quickgen")],
+        [InlineKeyboardButton(text="🔍 Check Code",    callback_data="adm:check"),
+         InlineKeyboardButton(text="💳 Add Credits",  callback_data="adm:add")],
+        [InlineKeyboardButton(text="📢 Broadcast",     callback_data="adm:broadcast")],
+        [InlineKeyboardButton(text="🧪 Webhook Test", callback_data="adm:test"),
+         InlineKeyboardButton(text="🐞 Debug Info",   callback_data="adm:debug")],
     ])
 
 # ═══════════════════════════ HELPERS ═══════════════════════════
@@ -192,7 +200,6 @@ def normalize_code(text: str) -> str:
     return text.strip().upper().replace(" ", "")
 
 async def generate_unique_code() -> str:
-    """Generate MVP-XXXXXXXXXXX guaranteed NEVER repeated (checked in Redis forever)."""
     while True:
         code = CODE_PREFIX + "".join(random.choices(CODE_ALPHABET, k=CODE_LEN))
         if not await r.sismember("codes:all", code):
@@ -214,14 +221,12 @@ async def add_credits(uid: int, amount: int, count_as_redeemed: bool = False):
         await r.hincrby("stats", "total_redeemed", amount)
 
 async def refund_undress(uid: int):
-    """Single refund routine — never counts as 'redeemed' so stats stay accurate."""
+    """Silent internal refund routine — never counts as 'redeemed'."""
     await add_credits(uid, CREDITS_PER_UNDRESS, count_as_redeemed=False)
     await r.hincrby("stats", "total_spent", -CREDITS_PER_UNDRESS)
-    await r.incr("stats:photos_failed")   # plain string counter — matches /debug reads
+    await r.incr("stats:photos_failed")
 
 async def _audit(text: str):
-    """Record what the webhook/server actually did — shown in /debug.
-    HTML-escaped so error text can never break Telegram message parsing."""
     try:
         await r.set("debug:disposition",
                     f"[{datetime.now().strftime('%H:%M:%S')}] {html.escape(text)}")
@@ -231,7 +236,6 @@ async def _audit(text: str):
 # ═══════════════════════════ UNDRESS API ═══════════════════════════
 
 def clean_api_key(key: str) -> str:
-    """Strip whitespace and remove ANY non-ASCII/invisible Unicode characters."""
     return "".join(
         ch for ch in (key or "").strip()
         if unicodedata.category(ch)[0] != "C"
@@ -248,7 +252,7 @@ async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
         {"Authorization": f"Bearer {key}"},
         {"X-API-Key": key},
         {"api-key": key},
-        {"Authorization": key},        # raw token, no prefix
+        {"Authorization": key},
     ]
 
     async with aiohttp.ClientSession() as session:
@@ -276,7 +280,7 @@ async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
                                 f"| body: {str(data)[:300]}")
 
                     if resp.status in (401, 403):
-                        continue   # wrong auth style → try the next one
+                        continue
 
                     try:
                         await r.set("debug:last_api", str(data)[:4000], ex=86400)
@@ -301,7 +305,6 @@ async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
 # ═══════════════ WEBHOOK RESULT PARSING ═════════════════════
 
 def _extract_result(data) -> tuple:
-    """Recursively find (base64_image, image_url) in ANY payload structure."""
     if isinstance(data, str):
         s = data.strip()
         if s.startswith("http") and any(
@@ -332,23 +335,16 @@ def _extract_result(data) -> tuple:
     return "", ""
 
 def _decode_b64(s: str) -> bytes:
-    """Handle data-URI prefixes and whitespace in base64."""
     if "," in s[:100] and s.strip().startswith("data:"):
         s = s.split(",", 1)[1]
     return base64.b64decode("".join(s.split()))
 
 def _parse_webhook_body(raw_bytes: bytes, ctype: str, query: dict) -> dict:
-    """Parse JSON / urlencoded / multipart bodies. Boundary is sniffed from
-    the BODY ITSELF as a fallback so a weird Content-Type can't break it.
-    (Confirmed via logs: the provider ALSO sends urlencoded sometimes —
-    both formats are handled.)"""
     if raw_bytes:
-        # 1) JSON
         try:
             return json.loads(raw_bytes.decode("utf-8"))
         except Exception:
             pass
-        # 2) urlencoded
         if "application/x-www-form-urlencoded" in ctype:
             try:
                 return dict(urllib.parse.parse_qsl(
@@ -356,7 +352,6 @@ def _parse_webhook_body(raw_bytes: bytes, ctype: str, query: dict) -> dict:
                     keep_blank_values=True))
             except Exception:
                 pass
-        # 3) multipart — boundary from Content-Type OR the body's first line
         boundary = None
         m = re.search(r'boundary="?([^";]+)"?', ctype)
         if m:
@@ -381,7 +376,6 @@ def _parse_webhook_body(raw_bytes: bytes, ctype: str, query: dict) -> dict:
     return dict(query)
 
 async def undress_result_handler(request: web.Request) -> web.Response:
-    # Read the body exactly ONCE, then parse manually
     raw_bytes = await request.read()
     raw_text = raw_bytes.decode("utf-8", errors="replace")
     ctype = request.headers.get("Content-Type", "(none)")
@@ -400,7 +394,6 @@ async def undress_result_handler(request: web.Request) -> web.Response:
     await _audit(f"parsed fields: {list(data.keys())}")
     log.info(f"📥 WEBHOOK PARSED: {data}")
 
-    # ── Find our job ──
     id_gen = (data.get("id_gen") or data.get("id") or
               data.get("request_id") or data.get("gen_id") or "")
 
@@ -415,7 +408,6 @@ async def undress_result_handler(request: web.Request) -> web.Response:
     await _audit(f"matched job id_gen={id_gen!r}")
     log.info(f"📥 Webhook matched job: {id_gen!r}")
 
-    # Atomic GETDEL — race with the sweeper is impossible
     raw_job = await r.getdel(f"job:{id_gen}") if id_gen else None
     if not raw_job:
         await _audit(f"NO JOB FOUND for id_gen={id_gen!r}")
@@ -426,7 +418,6 @@ async def undress_result_handler(request: web.Request) -> web.Response:
     chat_id, user_id = job["chat_id"], job["user_id"]
     await r.zrem("jobs:pending", id_gen)
 
-    # ── Extract the image from ANY structure ──
     b64, img_url = _extract_result(data)
     status = str(data.get("status", "")).lower()
 
@@ -439,12 +430,11 @@ async def undress_result_handler(request: web.Request) -> web.Response:
     try:
         if status in ("failed", "error") or (not b64 and not img_url):
             await refund_undress(user_id)
-            await _audit(f"REFUNDED — no image | keys={list(data.keys())} "
-                         f"| b64={'y' if b64 else 'n'} url={'y' if img_url else 'n'}")
+            await _audit(f"REFUNDED — no image | keys={list(data.keys())}")
             await cleanup_notice()
             await bot.send_message(
                 chat_id,
-                f"❌ <b>Undressing failed</b> 😢\n"
+                "❌ <b>Undressing failed</b> 😢\n"
                 f"Your <b>{CREDITS_PER_UNDRESS} credits were refunded</b>. 💎")
         else:
             caption = ("✨ <b>Here is your result!</b> 😏\n\n"
@@ -458,10 +448,9 @@ async def undress_result_handler(request: web.Request) -> web.Response:
                     await cleanup_notice()
                     await bot.send_message(
                         chat_id,
-                        f"❌ <b>Result was corrupted</b> 😢\n"
+                        "❌ <b>Result was corrupted</b> 😢\n"
                         f"Your <b>{CREDITS_PER_UNDRESS} credits were refunded</b>. 💎")
                     return web.json_response({"ok": True})
-                # ★ FIX: BufferedInputFile — aiogram 3 rejects raw BytesIO
                 await bot.send_photo(chat_id,
                                      BufferedInputFile(img, filename="result.jpg"),
                                      caption=caption, reply_markup=MAIN_KB)
@@ -471,7 +460,6 @@ async def undress_result_handler(request: web.Request) -> web.Response:
                 }) as s:
                     async with s.get(img_url, timeout=aiohttp.ClientTimeout(total=120)) as resp:
                         img_bytes = await resp.read()
-                # ★ FIX: BufferedInputFile — aiogram 3 rejects raw BytesIO
                 await bot.send_photo(chat_id,
                                      BufferedInputFile(img_bytes, filename="result.png"),
                                      caption=caption, reply_markup=MAIN_KB)
@@ -494,15 +482,15 @@ async def undress_result_handler(request: web.Request) -> web.Response:
 # ═════════════════ JOB TIMEOUT SWEEPER (auto-refund) ═════════════════
 
 async def job_sweeper():
-    """Every minute: refund any job older than JOB_TIMEOUT_SECONDS."""
-    log.info(f"⏰ Job sweeper started (auto-refund after "
+    """Silent safety net — refunds are handled without bothering the user
+    with technical details."""
+    log.info(f"⏰ Job sweeper started (silent auto-refund after "
              f"{JOB_TIMEOUT_SECONDS // 60} min)")
     while True:
         try:
             cutoff = int(time.time()) - JOB_TIMEOUT_SECONDS
             expired = await r.zrangebyscore("jobs:pending", 0, cutoff)
             for id_gen in expired:
-                # Atomic GETDEL — only ONE of {webhook, sweeper} claims a job
                 raw_job = await r.getdel(f"job:{id_gen}")
                 await r.zrem("jobs:pending", id_gen)
                 if not raw_job:
@@ -519,9 +507,10 @@ async def job_sweeper():
                 try:
                     await bot.send_message(
                         job["chat_id"],
-                        "⏳ <b>Your photo took too long to process</b> 😢\n"
-                        f"Your <b>{CREDITS_PER_UNDRESS} credits were automatically "
-                        "refunded</b>. 💎\nPlease try again!")
+                        "😅 <b>Sorry, your photo is taking longer than usual.</b>\n"
+                        "Your credits have been returned to your balance — "
+                        "please try again! 💎",
+                        reply_markup=MAIN_KB)
                 except Exception:
                     pass
         except Exception as e:
@@ -552,8 +541,7 @@ async def cmd_help(msg: Message):
         "ℹ️ <b>How to use this bot</b>\n\n"
         "1️⃣ Press <b>📸 Undress Photo</b>\n"
         "2️⃣ Send any photo (clear, full-body works best)\n"
-        "3️⃣ Wait up to 10 minutes — result arrives here!\n"
-        "   (auto-refund if it takes too long)\n\n"
+        "3️⃣ Hold on about a minute — your result arrives right here! ✨\n\n"
         f"💵 <b>Credits:</b>\n"
         f"• 1 undress = <b>{CREDITS_PER_UNDRESS} credits</b>\n"
         f"• 1 activation code = <b>{CREDITS_PER_CODE} credits</b> "
@@ -566,7 +554,6 @@ async def cmd_help(msg: Message):
 
 @router.message(Command("ping"))
 async def cmd_ping(msg: Message):
-    """Redis-free sanity check + Redis health in one command."""
     redis_ok = True
     try:
         await asyncio.wait_for(r.ping(), timeout=5)
@@ -575,6 +562,20 @@ async def cmd_ping(msg: Message):
     await msg.answer(
         f"🏓 pong\n"
         f"Redis: {'✅ ok' if redis_ok else '❌ DOWN/TIMEOUT'}")
+
+# ─── CANCEL (registered BEFORE state handlers so the ❌ Cancel
+#     button always wins over "photo, not text" / "enter code" prompts) ───
+
+@router.message(Command("cancel"))
+@router.message(F.text == CANCEL_TEXT)
+async def cancel_any(msg: Message, state: FSMContext):
+    """Works from ANY state — always returns the user to the main menu."""
+    await state.clear()
+    await msg.answer(
+        "🚫 <b>Okay, cancelled!</b>\n\n"
+        "What would you like to do next? 👇",
+        reply_markup=MAIN_KB,
+    )
 
 # ---------- UNDRESS FLOW ----------
 
@@ -592,9 +593,9 @@ async def start_undress(msg: Message, state: FSMContext):
         return
     await state.set_state(UserFSM.waiting_photo)
     await msg.answer(
-        f"📸 <b>Send me the photo you want to undress.</b>\n\n"
-        f"⚡ <b>{CREDITS_PER_UNDRESS} credits</b> will be deducted.\n"
-        "🚫 /cancel",
+        "📸 <b>Alright, send me the photo you want to undress!</b>\n\n"
+        "⚡ Tip: clear, full-body photos give the best results.\n"
+        "🚫 Or tap ❌ Cancel to go back.",
         reply_markup=CANCEL_KB,
     )
 
@@ -608,9 +609,9 @@ async def process_photo(msg: Message, state: FSMContext):
         await msg.answer("😢 Not enough credits. Recharge first!", reply_markup=MAIN_KB)
         return
 
-    notice = await msg.answer("⏳ <b>Processing your photo…</b> (10–60 sec")
+    notice = await msg.answer("📸 <b>Got it!</b> Working on your photo…")
 
-    # Deduct credits FIRST — refunded on any failure
+    # Deduct credits FIRST — refunded silently on any failure
     await r.hincrby(f"user:{uid}", "credits", -CREDITS_PER_UNDRESS)
     await r.hincrby("stats", "total_spent", CREDITS_PER_UNDRESS)
 
@@ -620,7 +621,8 @@ async def process_photo(msg: Message, state: FSMContext):
     except Exception as e:
         log.error(f"Download failed: {e}")
         await refund_undress(uid)
-        await notice.edit_text("❌ Failed to download photo. Try again.")
+        await notice.edit_text(
+            "❌ Couldn't download your photo. Please try again! 💎 (credits returned)")
         return
 
     id_gen = uuid.uuid4().hex
@@ -630,9 +632,8 @@ async def process_photo(msg: Message, state: FSMContext):
         await refund_undress(uid)
         http_status = resp.get("_http_status", "?")
         await notice.edit_text(
-            f"❌ <b>API Error (HTTP {http_status})</b>\n"
-            f"<code>{html.escape(str(resp.get('detail', resp.get('message', resp)))[:200])}</code>\n"
-            "💎 Your credits were refunded."
+            f"❌ <b>Oops, something went wrong (HTTP {http_status})</b>\n"
+            "Your credits were returned — please try again! 💎"
         )
         return
 
@@ -645,17 +646,19 @@ async def process_photo(msg: Message, state: FSMContext):
     }), ex=7200)
     await r.zadd("jobs:pending", {id_gen: int(time.time())})
 
+    # ★ Friendly message — no technical time limits mentioned
     await notice.edit_text(
-        "✅ Photo accepted!\n🪄 Undressing in progress…\n"
-        "⏳ Your result will arrive here shortly.\n"
-        f"<i>(If it takes longer than {JOB_TIMEOUT_SECONDS // 60} minutes, "
-        "your credits will be auto-refunded.)</i>"
+        "🪄 <b>Magic in progress…</b>\n\n"
+        "😌 Sit back and relax — your result usually arrives within a minute.\n"
+        "I'll send it right here when it's ready! ✨"
     )
     await state.clear()
 
 @router.message(UserFSM.waiting_photo)
 async def bad_photo(msg: Message):
-    await msg.answer("📷 Please send a <b>photo</b>, not text.")
+    await msg.answer(
+        "📷 <b>That's not a photo!</b>\n"
+        "Please send a picture, or tap ❌ Cancel to go back. 😊")
 
 @router.message(F.photo)
 async def stray_photo(msg: Message, state: FSMContext):
@@ -688,7 +691,8 @@ async def redeem_btn(cb: CallbackQuery, state: FSMContext):
     await state.set_state(UserFSM.waiting_code)
     await cb.message.answer(
         "🔑 <b>Enter your activation code now:</b>\n"
-        f"Format: <code>{CODE_PREFIX}XXXXXXXXXXX</code>\n\n🚫 /cancel",
+        f"Format: <code>{CODE_PREFIX}XXXXXXXXXXX</code>\n\n"
+        "🚫 Or tap ❌ Cancel to go back.",
         reply_markup=CANCEL_KB,
     )
 
@@ -702,7 +706,8 @@ async def cmd_redeem(msg: Message, state: FSMContext):
         await state.set_state(UserFSM.waiting_code)
         await msg.answer(
             "🔑 <b>Enter your activation code now:</b>\n"
-            f"Format: <code>{CODE_PREFIX}XXXXXXXXXXX</code>\n\n🚫 /cancel",
+            f"Format: <code>{CODE_PREFIX}XXXXXXXXXXX</code>\n\n"
+            "🚫 Or tap ❌ Cancel to go back.",
             reply_markup=CANCEL_KB,
         )
 
@@ -715,7 +720,8 @@ async def redeem_code(msg: Message, state: FSMContext):
     await do_redeem(msg, normalize_code(raw))
 
 async def do_redeem(msg: Message, code: str):
-    """Shared redemption logic."""
+    """The ONLY way users can gain credits: a REAL code you generated.
+    Atomic Lua redemption — impossible to reuse or forge a code."""
     uid = msg.from_user.id
 
     if not CODE_REGEX.match(code):
@@ -728,7 +734,9 @@ async def do_redeem(msg: Message, code: str):
         return
 
     if not await r.exists(f"code:{code}"):
-        await msg.answer("❌ Code not found. Please check and try again.", reply_markup=MAIN_KB)
+        await msg.answer(
+            "❌ Code not found. Please check and try again.",
+            reply_markup=MAIN_KB)
         return
 
     # Atomic check-and-mark — can never be redeemed twice
@@ -785,19 +793,48 @@ async def admin_panel(msg: Message, state: FSMContext):
     if msg.from_user.id != ADMIN_ID:
         return
     await state.clear()
-    await msg.answer("🛡 <b>Admin Control Panel</b>\nSelect an action:", reply_markup=admin_kb())
+    await msg.answer(await admin_dashboard_text(), reply_markup=admin_kb())
 
-@router.message(Command("debug"))
-async def cmd_debug(msg: Message):
-    """Admin-only: full pipeline diagnostics (all output HTML-escaped)."""
-    if msg.from_user.id != ADMIN_ID:
-        return
+async def admin_dashboard_text() -> str:
+    """Live overview shown with the admin panel buttons."""
+    users        = await r.scard("users")
+    total_codes  = await r.scard("codes:all")
+    used_codes   = await r.scard("codes:used")
+    free_codes   = max(total_codes - used_codes, 0)
+    spent        = int(await r.hget("stats", "total_spent") or 0)
+    redeem       = int(await r.hget("stats", "total_redeemed") or 0)
+    photos_done  = await r.get("stats:photos_done") or 0
+    photos_fail  = await r.get("stats:photos_failed") or 0
+    pending      = await r.zcard("jobs:pending")
+    circulating  = max(redeem - spent, 0)
+    now = datetime.now().strftime("%d %b %Y, %H:%M")
+    return (
+        "🛡 <b>ADMIN CONTROL PANEL</b>\n"
+        f"┌─────────────────────────────\n"
+        f"│ 🕐 <i>{now}</i>\n"
+        f"├─────────────────────────────\n"
+        f"│ 👥 Users: <b>{users}</b>\n"
+        f"│ 💎 Credits circulating: <b>{circulating}</b>\n"
+        f"│ ⏳ Jobs in progress: <b>{pending}</b>\n"
+        f"├─────────────────────────────\n"
+        f"│ 📸 Completed: <b>{photos_done}</b>   "
+        f"❌ Failed: <b>{photos_fail}</b>\n"
+        f"├─────────────────────────────\n"
+        f"│ 🔑 Codes: <b>{total_codes}</b> total, "
+        f"🟢 <b>{free_codes}</b> unused\n"
+        f"└─────────────────────────────\n\n"
+        "👇 <b>Select an action below:</b>"
+    )
+
+# ---------- SHARED DIAGNOSTICS (used by commands AND panel buttons) ----------
+
+async def show_debug(m: Message):
     disp      = await r.get("debug:disposition")
     ctype     = await r.get("debug:last_ctype")
     last_api  = await r.get("debug:last_api")
     last_hook = await r.get("debug:last_webhook")
     pending   = await r.zcard("jobs:pending")
-    await msg.answer(
+    await m.answer(
         "🐞 <b>DEBUG INFO</b>\n\n"
         f"🧭 LAST SERVER ACTION: <b>{html.escape(disp) if disp else '(nothing yet)'}</b>\n"
         f"📋 Webhook Content-Type: <code>{html.escape(ctype) if ctype else '(never received)'}</code>\n\n"
@@ -807,20 +844,20 @@ async def cmd_debug(msg: Message):
         disable_web_page_preview=True,
     )
 
-@router.message(Command("testcb"))
-async def cmd_testcb(msg: Message):
-    """Admin-only self-test: simulate the provider's webhook end-to-end.
-    Reports progress step-by-step so any hang is immediately visible."""
+@router.message(Command("debug"))
+async def cmd_debug(msg: Message):
     if msg.from_user.id != ADMIN_ID:
         return
-    id_gen = uuid.uuid4().hex
-    notice = await msg.answer("🧪 Self-test: 1/4 sent message…")
+    await show_debug(msg)
 
-    # 2 — save job to Redis
+async def run_webhook_test(m: Message):
+    """End-to-end webhook self-test (works from command or admin button)."""
+    id_gen = uuid.uuid4().hex
+    notice = await m.answer("🧪 Self-test: 1/4 sent message…")
     try:
         await r.set(f"job:{id_gen}", json.dumps({
-            "chat_id": msg.chat.id,
-            "user_id": msg.from_user.id,
+            "chat_id": m.chat.id,
+            "user_id": m.from_user.id,
             "notice_id": notice.message_id,
             "ts": int(time.time()),
         }), ex=3600)
@@ -830,9 +867,7 @@ async def cmd_testcb(msg: Message):
         await notice.edit_text(f"🧪 ❌ Redis write failed: <code>{html.escape(str(e))}</code>")
         return
 
-    # 3 — POST the provider-style payload to ourselves
-    forctype = aiohttp.FormData()
-    form = forctype
+    form = aiohttp.FormData()
     form.add_field("webhook", result_webhook_url())
     form.add_field("id_gen", id_gen)
     form.add_field("image_url", "https://picsum.photos/600")
@@ -848,7 +883,6 @@ async def cmd_testcb(msg: Message):
     except Exception as e:
         err = e
 
-    # 4 — read back what the server did
     await asyncio.sleep(2)
     try:
         result = await r.get("debug:disposition")
@@ -856,16 +890,20 @@ async def cmd_testcb(msg: Message):
         result = f"(Redis read failed: {html.escape(str(e))})"
 
     if err:
-        await notice.edit_text(f"🧪 Self-test 3/4 failed: <code>{html.escape(str(err))}</code>")
+        await notice.edit_text(f"🧪 Self-test failed: <code>{html.escape(str(err))}</code>")
     else:
-        await msg.answer(
+        await m.answer(
             f"🧪 <b>Self-test complete.</b>\n"
             f"HTTP of POST: <b>{code}</b>\n"
-            f"🧭 Disposition: <b>{html.escape(result) if result else '(none!)'}</b>\n\n"
-            "• Random photo arrived above → pipeline works end-to-end.\n"
-            "• 'REFUNDED' → parser issue with that payload.\n"
-            "• 'NO JOB FOUND' → Redis/job-save race.\n"
-            "• Nothing → old code still deployed.")
+            f"🧭 Disposition: <b>{html.escape(result) if result else '(none!)'}</b>")
+
+@router.message(Command("testcb"))
+async def cmd_testcb(msg: Message):
+    if msg.from_user.id != ADMIN_ID:
+        return
+    await run_webhook_test(msg)
+
+# ---------- ADMIN BUTTONS ----------
 
 @router.callback_query(F.data.startswith("adm:"))
 async def admin_actions(cb: CallbackQuery, state: FSMContext):
@@ -875,9 +913,13 @@ async def admin_actions(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
     if action == "stats":
-        await admin_stats(cb.message)
+        await cb.message.answer(await admin_dashboard_text(), reply_markup=admin_kb())
     elif action == "usage":
         await admin_usage(cb.message)
+    elif action == "debug":
+        await show_debug(cb.message)
+    elif action == "test":
+        await run_webhook_test(cb.message)
     elif action == "gen":
         await state.set_state(AdminFSM.gen_credits)
         await cb.message.answer(
@@ -901,19 +943,6 @@ async def admin_actions(cb: CallbackQuery, state: FSMContext):
         await state.set_state(AdminFSM.broadcast)
         await cb.message.answer("📢 Send the message to broadcast to ALL users:")
 
-async def admin_stats(m: Message):
-    users       = await r.scard("users")
-    total_codes = await r.scard("codes:all")
-    used_codes  = await r.scard("codes:used")
-    free_codes  = max(total_codes - used_codes, 0)
-    await m.answer(
-        "📊 <b>Platform Statistics</b>\n\n"
-        f"👥 Total users: <b>{users}</b>\n\n"
-        f"🔑 Total codes generated: <b>{total_codes}</b>\n"
-        f"✅ Codes used: <b>{used_codes}</b>\n"
-        f"🆓 Codes available: <b>{free_codes}</b>"
-    )
-
 async def admin_usage(m: Message):
     spent  = int(await r.hget("stats", "total_spent") or 0)
     redeem = int(await r.hget("stats", "total_redeemed") or 0)
@@ -921,12 +950,15 @@ async def admin_usage(m: Message):
     fails  = await r.get("stats:photos_failed") or 0
     circulating = max(redeem - spent, 0)
     await m.answer(
-        "📈 <b>Credit Usage Metrics</b>\n\n"
-        f"💎 Total credits redeemed: <b>{redeem}</b>\n"
-        f"🔥 Total credits spent: <b>{spent}</b>\n"
-        f"💰 Credits in circulation: <b>{circulating}</b>\n\n"
-        f"📸 Photos completed: <b>{photos}</b>\n"
-        f"❌ Photos failed/refunded: <b>{fails}</b>"
+        "📈 <b>CREDIT USAGE REPORT</b>\n"
+        f"┌─────────────────────────────\n"
+        f"│ 💎 Redeemed: <b>{redeem}</b>\n"
+        f"│ 🔥 Spent on photos: <b>{spent}</b>\n"
+        f"│ 💰 In circulation: <b>{circulating}</b>\n"
+        f"├─────────────────────────────\n"
+        f"│ 📸 Completed: <b>{photos}</b>\n"
+        f"│ ❌ Failed/refunded: <b>{fails}</b>\n"
+        f"└─────────────────────────────"
     )
 
 # ---------- GEN CODES FLOW ----------
@@ -991,7 +1023,7 @@ async def admin_check(msg: Message, state: FSMContext):
         text += f"👤 Used by: <code>{d.get('used_by')}</code>\n🕒 Used at: {d.get('used_at')}"
     await msg.answer(text)
 
-# ---------- ADD CREDITS TO USER ----------
+# ---------- ADD CREDITS TO USER (admin-only path) ----------
 
 @router.message(AdminFSM.add_user_id)
 async def admin_add_uid(msg: Message, state: FSMContext):
@@ -1048,12 +1080,7 @@ async def admin_broadcast(msg: Message, state: FSMContext):
 
     await status.edit_text(f"📢 <b>Broadcast done!</b>\n✅ Sent: {sent} | ❌ Failed: {failed}")
 
-# ═══════════════════════════ CANCEL / FALLBACK ═══════════════════════════
-
-@router.message(Command("cancel"))
-async def cancel(msg: Message, state: FSMContext):
-    await state.clear()
-    await msg.answer("🚫 Cancelled.", reply_markup=MAIN_KB)
+# ═══════════════════════════ FALLBACK ═══════════════════════════
 
 @router.message(F.text)
 async def fallback(msg: Message, state: FSMContext):
@@ -1083,7 +1110,6 @@ async def main():
         log.error(f"❌ Redis connection failed: {e}")
         return
 
-    # Webhook server for the undress API results
     app = web.Application()
     route = "/undress/result" + (f"/{WEBHOOK_SECRET}" if WEBHOOK_SECRET else "")
     app.router.add_post(route, undress_result_handler)
@@ -1095,7 +1121,6 @@ async def main():
     log.info(f"🌐 Result webhook server listening on :{PORT} "
              f"| public: {result_webhook_url()}")
 
-    # Auto-refund sweeper
     asyncio.create_task(job_sweeper())
 
     await bot.delete_webhook(drop_pending_updates=True)
