@@ -14,6 +14,7 @@ import os
 import random
 import re
 import time
+import unicodedata
 import uuid
 from datetime import datetime
 from io import BytesIO
@@ -172,22 +173,68 @@ async def add_credits(uid: int, amount: int):
 
 # ═══════════════════════════ UNDRESS API ═══════════════════════════
 
+def clean_api_key(key: str) -> str:
+    """Strip whitespace and remove ANY non-ASCII/invisible Unicode characters.
+    Protects against copy-protection Unicode in provider messages."""
+    return "".join(
+        ch for ch in (key or "").strip()
+        if unicodedata.category(ch)[0] != "C"   # removes control/invisible chars
+        and ord(ch) < 128                        # keeps plain ASCII only
+    )
+
 async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
     url = f"{API_BASE}/api/v1/photos/undress"
-    headers = {"Authorization": f"Bearer {API_KEY}"}
+    key = clean_api_key(API_KEY)
+    log.info(f"🌐 Undress API → POST {url} | key starts: {key[:15]}… "
+             f"(length={len(key)})")
+
     form = aiohttp.FormData()
     form.add_field("id_gen", id_gen)
     form.add_field("photo", photo_bytes, filename="photo.jpg", content_type="image/jpeg")
     form.add_field("webhook", f"{WEBAPP_URL}/undress/result")
 
+    # Try ALL common auth header styles — the first one that works wins
+    auth_variants = [
+        {"Authorization": f"Bearer {key}"},
+        {"X-API-Key": key},
+        {"api-key": key},
+        {"Authorization": key},        # raw token, no prefix
+    ]
+
     async with aiohttp.ClientSession() as session:
-        async with session.post(url, data=form, headers=headers,
-                               timeout=aiohttp.ClientTimeout(total=120)) as resp:
+        for headers in auth_variants:
             try:
-                data = await resp.json()
-            except Exception:
-                data = {"status": "error", "message": await resp.text()}
-            return resp.status == 200, data
+                async with session.post(
+                    url,
+                    data=aiohttp.FormData([
+                        ("id_gen", id_gen),
+                        ("photo", photo_bytes),
+                        ("webhook", f"{WEBAPP_URL}/undress/result"),
+                    ]),
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=120),
+                ) as resp:
+                    log.warning(f"🌐 API response: HTTP {resp.status} "
+                                f"| header tried: {list(headers)[0]}")
+                    try:
+                        data = await resp.json()
+                    except Exception:
+                        data = {"status": "error", "message": await resp.text()}
+
+                    if resp.status in (401, 403):
+                        continue   # wrong auth style → try the next one
+                    data["_http_status"] = resp.status
+                    data["_auth_style"] = list(headers)[0]
+                    return resp.status == 200, data
+            except Exception as e:
+                log.error(f"🌐 Request failed with {list(headers)[0]}: {e}")
+
+    log.error("🚨 All auth header variants failed (401/403) — check API_KEY!")
+    return False, {
+        "status": "error",
+        "message": "Auth failed with all header styles — check API_KEY",
+        "_http_status": 401,
+    }
 
 # ═══════════════════════════ USER PANEL ═══════════════════════════
 
@@ -278,8 +325,10 @@ async def process_photo(msg: Message, state: FSMContext):
     if not ok:
         await add_credits(uid, CREDITS_PER_UNDRESS)
         await r.hincrby("stats", "total_spent", -CREDITS_PER_UNDRESS)
+        http_status = resp.get("_http_status", "?")
         await notice.edit_text(
-            f"❌ <b>API Error</b>\n<code>{str(resp.get('message', resp))[:200]}</code>\n"
+            f"❌ <b>API Error (HTTP {http_status})</b>\n"
+            f"<code>{str(resp.get('detail', resp.get('message', resp)))[:200]}</code>\n"
             "💎 Your credits were refunded."
         )
         return
@@ -335,7 +384,7 @@ async def redeem_btn(cb: CallbackQuery, state: FSMContext):
 async def redeem_code(msg: Message, state: FSMContext):
     await state.clear()
     raw = msg.text.strip()
-    if raw.lower().startswith("/redeem"):     # FIX: allow "/redeem CODE" too
+    if raw.lower().startswith("/redeem"):     # allow "/redeem CODE" too
         raw = raw[7:]
     await do_redeem(msg, normalize_code(raw))
 
@@ -368,7 +417,7 @@ async def do_redeem(msg: Message, code: str):
         "used_by": str(uid),
         "used_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
     })
-    await r.sadd("codes:used", code)   # FIX: track redemptions for accurate admin stats
+    await r.sadd("codes:used", code)   # track redemptions for accurate admin stats
     await add_credits(uid, credits)
     user = await get_user(uid)
 
@@ -606,7 +655,7 @@ async def cancel(msg: Message, state: FSMContext):
 async def fallback(msg: Message, state: FSMContext):
     """Users can type their activation code directly in chat, or /redeem CODE."""
     raw = msg.text.strip()
-    if raw.lower().startswith("/redeem"):        # FIX: handle "/redeem CODE"
+    if raw.lower().startswith("/redeem"):        # handle "/redeem CODE"
         raw = raw[7:]
     code = normalize_code(raw)
     if CODE_REGEX.match(code):
