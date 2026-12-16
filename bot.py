@@ -3,6 +3,7 @@
 ║            ULTIMATE UNDRESS TELEGRAM BOT             ║
 ║  Credits: 8 per activation code = 4 undresses        ║
 ║  Admin Panel • Unique Codes • Web Store Ready         ║
+║  Force Join Group • WhatsApp Support • Live Settings  ║
 ╚══════════════════════════════════════════════════════╝
 """
 
@@ -70,7 +71,7 @@ UNDRESSES_PER_CODE    = 4
 CREDITS_PER_CODE      = CREDITS_PER_UNDRESS * UNDRESSES_PER_CODE  # 8
 
 # ─── Job sweeper ───
-JOB_TIMEOUT_SECONDS = 600   # silent safety net — NOT mentioned to users anymore
+JOB_TIMEOUT_SECONDS = 600   # silent safety net
 
 # ─── Activation codes ───
 CODE_PREFIX   = "MVP-"
@@ -101,13 +102,7 @@ r   = aioredis.from_url(
 router = Router()
 dp.include_router(router)
 
-# ─── SECURITY ─────────────────────────────────────────────────────
-# Credits can ONLY enter a user's account through:
-#   1) Redeeming a REAL activation code (atomic Lua script below —
-#      a code exists only if YOU generated it, and can be used exactly once)
-#   2) YOU (admin) transferring credits via the panel
-# There is no other handler in this bot that writes a positive credit
-# delta. Users typing codes / messages can never create credits.
+# Atomic code redemption — a code can NEVER be redeemed twice
 _REDEEM_LUA = """
 local used = redis.call('HGET', KEYS[1], 'used')
 if used == '1' then return -1 end
@@ -134,6 +129,80 @@ class AdminFSM(StatesGroup):
     add_user_id   = State()
     add_amount    = State()
     broadcast     = State()
+    set_group     = State()
+    set_whatsapp  = State()
+    set_apikey    = State()
+    look_user     = State()
+
+# ═══════════════════════════ LIVE SETTINGS (Redis) ═══════════════════════════
+# These can be changed from the Admin Panel WITHOUT redeploying:
+#   settings:group_url    → public link to your tutorial/community group
+#   settings:group_chat  → @username or numeric ID (used for join checks)
+#   settings:force_join   → "1" = users MUST join before undressing
+#   settings:whatsapp     → wa.me link for customer support
+#   settings:api_key      → overrides the API_KEY env var
+
+async def get_setting(name: str, default: str = "") -> str:
+    try:
+        return await r.get(f"settings:{name}") or default
+    except Exception:
+        return default
+
+async def set_setting(name: str, value: str):
+    await r.set(f"settings:{name}", value)
+
+def parse_group_identifier(text: str) -> tuple:
+    """Accept a full URL / @username / plain username / numeric ID.
+    Returns (group_url, group_chat) where chat is what getChatMember accepts."""
+    text = text.strip()
+    if not text:
+        return "", ""
+    chat = text
+    url = text
+    # Full URL: https://t.me/mygroup or https://t.me/+invitehash
+    m = re.search(r"t\.me/(?:\+)?([^/?\s]+)", text)
+    if m:
+        ident = m.group(1)
+        if text.find("/+") != -1:      # private invite link
+            url, chat = text, text    # can't check join via invite link alone
+        else:
+            url, chat = f"https://t.me/{ident}", ident.lstrip("@")
+    elif text.startswith("@"):
+        chat = text[1:]
+        url = f"https://t.me/{chat}"
+    if re.fullmatch(r"-?\d{5,}", chat):  # numeric id
+        url, chat = text, int(chat)
+    return url, str(chat)
+
+async def get_group_for_check():
+    """Returns something bot.get_chat_member accepts, or None."""
+    ident = await get_setting("group_chat")
+    if not ident:
+        return None
+    if ident.lstrip("-").isdigit():
+        return int(ident)
+    return "@" + ident.lstrip("@")
+
+async def check_membership(uid: int) -> bool:
+    """True if user is a member of the group (or if check impossible/bot
+    isn't admin there → don't block the user)."""
+    gid = await get_group_for_check()
+    if gid is None:
+        return True
+    # cached result (30 min) to avoid hammering the Telegram API
+    cached = await r.get(f"joined:{uid}")
+    if cached == "1":
+        return True
+    try:
+        member = await bot.get_chat_member(gid, uid)
+        ok = member.status in ("member", "administrator", "creator")
+    except Exception:
+        # Bot can't check (not admin in group / private invite link) —
+        # never block paying users because of a config issue.
+        return True
+    if ok:
+        await r.set(f"joined:{uid}", "1", ex=1800)
+    return ok
 
 # ═══════════════════════════ KEYBOARDS ═══════════════════════════
 
@@ -141,7 +210,7 @@ MAIN_KB = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📸 Undress Photo")],
         [KeyboardButton(text="💎 Recharge Credits"), KeyboardButton(text="👤 My Profile")],
-        [KeyboardButton(text="ℹ️ Help")],
+        [KeyboardButton(text="ℹ️ Help"), KeyboardButton(text="🎧 Community")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Use buttons or type your code…",
@@ -152,26 +221,70 @@ CANCEL_KB = ReplyKeyboardMarkup(
     resize_keyboard=True,
 )
 
-def recharge_kb() -> InlineKeyboardMarkup:
+async def welcome_kb() -> InlineKeyboardMarkup:
+    """Buttons shown with /start — community group + WhatsApp support."""
+    rows = []
+    group_url = await get_setting("group_url")
+    wa = await get_setting("whatsapp")
+    if group_url:
+        rows.append([InlineKeyboardButton(text="🎧 Join Our Community & Tutorials", url=group_url)])
+    if wa:
+        rows.insert(0, [InlineKeyboardButton(text="💬 WhatsApp Support", url=wa)])
+    if not rows:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def community_kb(group_url: str = None, wa: str = None) -> InlineKeyboardMarkup:
+    rows = []
+    if group_url:
+        rows.append([InlineKeyboardButton(text="🎧 Join Our Community", url=group_url)])
+    if wa:
+        rows.append([InlineKeyboardButton(text="💬 WhatsApp Support", url=wa)])
+    if not rows:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+async def recharge_kb() -> InlineKeyboardMarkup:
     rows = []
     if PURCHASE_URL:
         rows.append([InlineKeyboardButton(text="🛒 Buy Activation Code Online", url=PURCHASE_URL)])
     if ADMIN_CONTACT:
         rows.append([InlineKeyboardButton(text="👨‍💼 Contact Admin to Buy", url=ADMIN_CONTACT)])
+    wa = await get_setting("whatsapp")
+    if wa:
+        rows.append([InlineKeyboardButton(text="💬 WhatsApp Support", url=wa)])
     rows.append([InlineKeyboardButton(text="🔑 I Have a Code — Redeem Now", callback_data="user:redeem")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def admin_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📊 Dashboard",     callback_data="adm:stats"),
-         InlineKeyboardButton(text="📈 Usage Report", callback_data="adm:usage")],
+        [InlineKeyboardButton(text="📊 Dashboard",       callback_data="adm:stats"),
+         InlineKeyboardButton(text="📈 Usage Report",   callback_data="adm:usage")],
         [InlineKeyboardButton(text="➕ Generate Codes", callback_data="adm:gen"),
          InlineKeyboardButton(text="⚡ Quick 8💎 Code", callback_data="adm:quickgen")],
-        [InlineKeyboardButton(text="🔍 Check Code",    callback_data="adm:check"),
-         InlineKeyboardButton(text="💳 Add Credits",  callback_data="adm:add")],
-        [InlineKeyboardButton(text="📢 Broadcast",     callback_data="adm:broadcast")],
-        [InlineKeyboardButton(text="🧪 Webhook Test", callback_data="adm:test"),
-         InlineKeyboardButton(text="🐞 Debug Info",   callback_data="adm:debug")],
+        [InlineKeyboardButton(text="🔍 Check Code",      callback_data="adm:check"),
+         InlineKeyboardButton(text="💳 Add Credits",    callback_data="adm:add")],
+        [InlineKeyboardButton(text="👤 Find User",      callback_data="adm:lookuser"),
+         InlineKeyboardButton(text="📢 Broadcast",      callback_data="adm:broadcast")],
+        [InlineKeyboardButton(text="⚙️ Settings",       callback_data="adm:settings")],
+        [InlineKeyboardButton(text="🧪 Webhook Test",   callback_data="adm:test"),
+         InlineKeyboardButton(text="🐞 Debug Info",     callback_data="adm:debug")],
+    ])
+
+def settings_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎧 Set Group Link",  callback_data="adm:set_group"),
+         InlineKeyboardButton(text="🔒 Force Join: see status", callback_data="adm:toggle_force")],
+        [InlineKeyboardButton(text="💬 Set WhatsApp",    callback_data="adm:set_whatsapp"),
+         InlineKeyboardButton(text="🔑 Set API Key",     callback_data="adm:set_apikey")],
+        [InlineKeyboardButton(text="📝 Show All Settings", callback_data="adm:show_settings")],
+        [InlineKeyboardButton(text="⬅️ Back to Panel",   callback_data="adm:stats")],
+    ])
+
+def force_join_kb(group_url: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎧 Join Group", url=group_url)],
+        [InlineKeyboardButton(text="✅ I've Joined — Continue", callback_data="user:checkjoin")],
     ])
 
 # ═══════════════════════════ HELPERS ═══════════════════════════
@@ -221,7 +334,6 @@ async def add_credits(uid: int, amount: int, count_as_redeemed: bool = False):
         await r.hincrby("stats", "total_redeemed", amount)
 
 async def refund_undress(uid: int):
-    """Silent internal refund routine — never counts as 'redeemed'."""
     await add_credits(uid, CREDITS_PER_UNDRESS, count_as_redeemed=False)
     await r.hincrby("stats", "total_spent", -CREDITS_PER_UNDRESS)
     await r.incr("stats:photos_failed")
@@ -244,7 +356,9 @@ def clean_api_key(key: str) -> str:
 
 async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
     url = f"{API_BASE}/api/v1/photos/undress"
-    key = clean_api_key(API_KEY)
+    # ★ LIVE API KEY: uses the value from the Admin Settings panel if set,
+    # otherwise falls back to the API_KEY env var. No redeploy needed.
+    key = clean_api_key(await get_setting("api_key", API_KEY))
     log.info(f"🌐 Undress API → POST {url} | key starts: {key[:15]}… "
              f"(length={len(key)})")
 
@@ -295,10 +409,10 @@ async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
             except Exception as e:
                 log.error(f"🌐 Request failed with {list(headers)[0]}: {e}")
 
-    log.error("🚨 All auth header variants failed — check API_KEY!")
+    log.error("🚨 All auth header variants failed — check API key in Settings!")
     return False, {
         "status": "error",
-        "message": "Auth failed with all header styles — check API_KEY",
+        "message": "Auth failed with all header styles — check API key",
         "_http_status": 401,
     }
 
@@ -482,8 +596,6 @@ async def undress_result_handler(request: web.Request) -> web.Response:
 # ═════════════════ JOB TIMEOUT SWEEPER (auto-refund) ═════════════════
 
 async def job_sweeper():
-    """Silent safety net — refunds are handled without bothering the user
-    with technical details."""
     log.info(f"⏰ Job sweeper started (silent auto-refund after "
              f"{JOB_TIMEOUT_SECONDS // 60} min)")
     while True:
@@ -519,6 +631,23 @@ async def job_sweeper():
 
 # ═══════════════════════════ USER PANEL ═══════════════════════════
 
+@router.message(CommandStart())
+async def cmd_start(msg: Message, state: FSMContext):
+    await state.clear()
+    await register_user(msg)
+    kb = await welcome_kb()
+    await msg.answer(WELCOME, reply_markup=MAIN_KB)
+    if kb:
+        await msg.answer(
+            "🎉 <b>Quick start:</b>\n"
+            "1️⃣ Press <b>📸 Undress Photo</b>\n"
+            "2️⃣ Send your photo\n"
+            "3️⃣ Get your result in about a minute!\n\n"
+            "👇 Need help? Watch tutorials & join our community, "
+            "or chat with us directly:",
+            reply_markup=kb,
+        )
+
 WELCOME = (
     "👋 <b>Welcome to Ultimate Undress Bot!</b>\n\n"
     "✨ Transform your photos with AI magic.\n\n"
@@ -529,14 +658,10 @@ WELCOME = (
     "💎 Get your activation code from the Recharge Center!"
 )
 
-@router.message(CommandStart())
-async def cmd_start(msg: Message, state: FSMContext):
-    await state.clear()
-    await register_user(msg)
-    await msg.answer(WELCOME, reply_markup=MAIN_KB)
-
 @router.message(F.text == "ℹ️ Help")
 async def cmd_help(msg: Message):
+    group_url = await get_setting("group_url")
+    wa = await get_setting("whatsapp")
     text = (
         "ℹ️ <b>How to use this bot</b>\n\n"
         "1️⃣ Press <b>📸 Undress Photo</b>\n"
@@ -551,6 +676,31 @@ async def cmd_help(msg: Message):
         "🚫 /cancel anytime."
     )
     await msg.answer(text)
+    kb = community_kb(group_url, wa)
+    if kb:
+        await msg.answer("🎧 <b>Tutorials & Community:</b>\n"
+                         "Join our group for guides, tips and support. "
+                         "Or reach us instantly on WhatsApp 👇",
+                         reply_markup=kb)
+
+@router.message(F.text == "🎧 Community")
+async def cmd_community(msg: Message, state: FSMContext):
+    """Community/tutorial hub — group and WhatsApp in one place."""
+    await state.clear()
+    group_url = await get_setting("group_url")
+    wa = await get_setting("whatsapp")
+    kb = community_kb(group_url, wa)
+    if kb:
+        text = ("🎧 <b>COMMUNITY &amp; SUPPORT</b>\n\n"
+                "• 📚 Step-by-step tutorials\n"
+                "• 💡 Tips for the best results\n"
+                "• 🛟 Help from admins and members\n\n"
+                "👇 Tap a button below:")
+        await msg.answer(text, reply_markup=kb)
+    else:
+        await msg.answer(
+            "🎧 <b>Community &amp; Support</b>\n\n"
+            "Our community links are being set up — please check back soon! 😊")
 
 @router.message(Command("ping"))
 async def cmd_ping(msg: Message):
@@ -563,13 +713,11 @@ async def cmd_ping(msg: Message):
         f"🏓 pong\n"
         f"Redis: {'✅ ok' if redis_ok else '❌ DOWN/TIMEOUT'}")
 
-# ─── CANCEL (registered BEFORE state handlers so the ❌ Cancel
-#     button always wins over "photo, not text" / "enter code" prompts) ───
+# ─── CANCEL (registered BEFORE state handlers) ───
 
 @router.message(Command("cancel"))
 @router.message(F.text == CANCEL_TEXT)
 async def cancel_any(msg: Message, state: FSMContext):
-    """Works from ANY state — always returns the user to the main menu."""
     await state.clear()
     await msg.answer(
         "🚫 <b>Okay, cancelled!</b>\n\n"
@@ -577,7 +725,31 @@ async def cancel_any(msg: Message, state: FSMContext):
         reply_markup=MAIN_KB,
     )
 
-# ---------- UNDRESS FLOW ----------
+# ---------- UNDRESS FLOW (with optional FORCE JOIN gate) ----------
+
+async def ensure_joined(msg_or_cb, user_id: int, chat_id: int, state: FSMContext) -> bool:
+    """Returns True if the user may continue (member / not enforced).
+    If forced and not a member, shows the join message."""
+    force = await get_setting("force_join", "0") == "1"
+    if not force:
+        return True
+    group_url = await get_setting("group_url")
+    if not group_url:
+        return True   # no group configured → don't block
+    if await check_membership(user_id):
+        return True
+    # not a member yet → show join gate
+    await bot.send_message(
+        chat_id,
+        "🎧 <b>One quick thing first!</b>\n\n"
+        "Join our community group to unlock the bot — it's where we post:\n"
+        "• 📚 tutorials for perfect results\n"
+        "• 🎁 free code giveaways\n"
+        "• 🛟 instant support\n\n"
+        "👉 Join, then tap <b>✅ I've Joined — Continue</b> below.",
+        reply_markup=force_join_kb(group_url),
+    )
+    return False
 
 @router.message(F.text == "📸 Undress Photo")
 async def start_undress(msg: Message, state: FSMContext):
@@ -591,6 +763,9 @@ async def start_undress(msg: Message, state: FSMContext):
             reply_markup=MAIN_KB,
         )
         return
+    # Force-join gate
+    if not await ensure_joined(msg, msg.from_user.id, msg.chat.id, state):
+        return
     await state.set_state(UserFSM.waiting_photo)
     await msg.answer(
         "📸 <b>Alright, send me the photo you want to undress!</b>\n\n"
@@ -598,6 +773,31 @@ async def start_undress(msg: Message, state: FSMContext):
         "🚫 Or tap ❌ Cancel to go back.",
         reply_markup=CANCEL_KB,
     )
+
+@router.callback_query(F.data == "user:checkjoin")
+async def check_join_btn(cb: CallbackQuery, state: FSMContext):
+    """User pressed 'I've Joined' — re-check membership, then prompt for photo."""
+    await cb.answer()
+    if await check_membership(cb.from_user.id):
+        await cb.message.delete()
+        user = await get_user(cb.from_user.id)
+        if user is None or user["credits"] < CREDITS_PER_UNDRESS:
+            await cb.message.answer(
+                f"🎉 <b>Welcome to the community!</b>\n\n"
+                "You're all set — now press 💎 <b>Recharge Credits</b> to "
+                "get some credits first! 😊",
+                reply_markup=MAIN_KB)
+        else:
+            await cb.message.answer(
+                "🎉 <b>Welcome to the community!</b>\n\n"
+                "📸 <b>Now send me the photo you want to undress!</b>\n\n"
+                "⚡ Tip: clear, full-body photos give the best results.",
+                reply_markup=CANCEL_KB)
+            await state.set_state(UserFSM.waiting_photo)
+    else:
+        await cb.answer(
+            "🤔 You haven't joined the group yet — join first, then tap again!",
+            show_alert=True)
 
 @router.message(UserFSM.waiting_photo, F.photo)
 async def process_photo(msg: Message, state: FSMContext):
@@ -611,7 +811,6 @@ async def process_photo(msg: Message, state: FSMContext):
 
     notice = await msg.answer("📸 <b>Got it!</b> Working on your photo…")
 
-    # Deduct credits FIRST — refunded silently on any failure
     await r.hincrby(f"user:{uid}", "credits", -CREDITS_PER_UNDRESS)
     await r.hincrby("stats", "total_spent", CREDITS_PER_UNDRESS)
 
@@ -637,7 +836,6 @@ async def process_photo(msg: Message, state: FSMContext):
         )
         return
 
-    # Save pending job — must exist before the webhook can arrive
     await r.set(f"job:{id_gen}", json.dumps({
         "chat_id": msg.chat.id,
         "user_id": uid,
@@ -646,7 +844,6 @@ async def process_photo(msg: Message, state: FSMContext):
     }), ex=7200)
     await r.zadd("jobs:pending", {id_gen: int(time.time())})
 
-    # ★ Friendly message — no technical time limits mentioned
     await notice.edit_text(
         "🪄 <b>Magic in progress…</b>\n\n"
         "😌 Sit back and relax — your result usually arrives within a minute.\n"
@@ -683,7 +880,7 @@ async def recharge_center(msg: Message, state: FSMContext):
         "• One-time use only\n\n"
         "👇 <b>Get your code:</b>"
     )
-    await msg.answer(text, reply_markup=recharge_kb())
+    await msg.answer(text, reply_markup=await recharge_kb())
 
 @router.callback_query(F.data == "user:redeem")
 async def redeem_btn(cb: CallbackQuery, state: FSMContext):
@@ -720,8 +917,7 @@ async def redeem_code(msg: Message, state: FSMContext):
     await do_redeem(msg, normalize_code(raw))
 
 async def do_redeem(msg: Message, code: str):
-    """The ONLY way users can gain credits: a REAL code you generated.
-    Atomic Lua redemption — impossible to reuse or forge a code."""
+    """The ONLY way users can gain credits: a REAL code you generated."""
     uid = msg.from_user.id
 
     if not CODE_REGEX.match(code):
@@ -739,7 +935,6 @@ async def do_redeem(msg: Message, code: str):
             reply_markup=MAIN_KB)
         return
 
-    # Atomic check-and-mark — can never be redeemed twice
     credits = await redeem_script(
         keys=[f"code:{code}"],
         args=[str(uid), datetime.now().strftime("%Y-%m-%d %H:%M")],
@@ -795,8 +990,14 @@ async def admin_panel(msg: Message, state: FSMContext):
     await state.clear()
     await msg.answer(await admin_dashboard_text(), reply_markup=admin_kb())
 
+@router.message(Command("settings"))
+async def cmd_settings(msg: Message, state: FSMContext):
+    if msg.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    await msg.answer(await settings_text(), reply_markup=settings_kb())
+
 async def admin_dashboard_text() -> str:
-    """Live overview shown with the admin panel buttons."""
     users        = await r.scard("users")
     total_codes  = await r.scard("codes:all")
     used_codes   = await r.scard("codes:used")
@@ -826,7 +1027,26 @@ async def admin_dashboard_text() -> str:
         "👇 <b>Select an action below:</b>"
     )
 
-# ---------- SHARED DIAGNOSTICS (used by commands AND panel buttons) ----------
+async def settings_text() -> str:
+    group_url = await get_setting("group_url", "(not set)")
+    group_chat = await get_setting("group_chat", "(not set)")
+    force = await get_setting("force_join", "0") == "1"
+    wa = await get_setting("whatsapp", "(not set)")
+    key_live = await get_setting("api_key")
+    key_status = ("✅ custom (overrides env)" if key_live else "env variable")
+    return (
+        "⚙️ <b>LIVE SETTINGS</b>\n"
+        "┌─────────────────────────────\n"
+        f"│ 🎧 Group link: <code>{html.escape(group_url)}</code>\n"
+        f"│ 🔎 Group ID for checks: <code>{html.escape(group_chat)}</code>\n"
+        f"│ 🔒 Force join: <b>{'ON — users MUST join' if force else 'OFF — optional'}</b>\n"
+        f"│ 💬 WhatsApp: <code>{html.escape(wa)}</code>\n"
+        f"│ 🔑 API key: <b>{key_status}</b>\n"
+        "└─────────────────────────────\n\n"
+        "👇 <b>Change anything below:</b>"
+    )
+
+# ---------- SHARED DIAGNOSTICS ----------
 
 async def show_debug(m: Message):
     disp      = await r.get("debug:disposition")
@@ -851,7 +1071,6 @@ async def cmd_debug(msg: Message):
     await show_debug(msg)
 
 async def run_webhook_test(m: Message):
-    """End-to-end webhook self-test (works from command or admin button)."""
     id_gen = uuid.uuid4().hex
     notice = await m.answer("🧪 Self-test: 1/4 sent message…")
     try:
@@ -920,6 +1139,53 @@ async def admin_actions(cb: CallbackQuery, state: FSMContext):
         await show_debug(cb.message)
     elif action == "test":
         await run_webhook_test(cb.message)
+    elif action == "settings":
+        await state.clear()
+        await cb.message.answer(await settings_text(), reply_markup=settings_kb())
+    elif action == "show_settings":
+        await cb.message.answer(await settings_text(), reply_markup=settings_kb())
+
+    elif action == "set_group":
+        await state.set_state(AdminFSM.set_group)
+        await cb.message.answer(
+            "🎧 <b>Send me the group link / @username:</b>\n\n"
+            "Examples:\n"
+            "• <code>https://t.me/mygroup</code>\n"
+            "• <code>@mygroup</code>\n"
+            "• <code>-1001234567890</code> (numeric ID)\n\n"
+            "⚠️ For the join-check to work, the bot must be "
+            "<b>admin in that group</b>. Send <code>none</code> to clear.")
+
+    elif action == "toggle_force":
+        current = await get_setting("force_join", "0")
+        new = "0" if current == "1" else "1"
+        await set_setting("force_join", new)
+        state_txt = "🔒 <b>ON</b> — users MUST join the group before undressing" \
+                    if new == "1" else "🔓 <b>OFF</b> — joining is optional"
+        await cb.message.answer(
+            f"✅ Force join is now: {state_txt}")
+        await cb.message.answer(await settings_text(), reply_markup=settings_kb())
+
+    elif action == "set_whatsapp":
+        await state.set_state(AdminFSM.set_whatsapp)
+        await cb.message.answer(
+            "💬 <b>Send me your WhatsApp link:</b>\n\n"
+            "Format: <code>https://wa.me/234XXXXXXXXXX</code>\n"
+            "(wa.me + your number with country code, no + sign)\n\n"
+            "Send <code>none</code> to remove the button.")
+
+    elif action == "set_apikey":
+        await state.set_state(AdminFSM.set_apikey)
+        await cb.message.answer(
+            "🔑 <b>Send me the new API key:</b>\n\n"
+            "It takes effect immediately for all new photos "
+            "(no redeploy needed).\n\n"
+            "Send <code>none</code> to go back to the API_KEY env variable.")
+
+    elif action == "lookuser":
+        await state.set_state(AdminFSM.look_user)
+        await cb.message.answer("👤 Send me the user's <b>Telegram ID</b> to view their profile:")
+
     elif action == "gen":
         await state.set_state(AdminFSM.gen_credits)
         await cb.message.answer(
@@ -958,6 +1224,91 @@ async def admin_usage(m: Message):
         f"├─────────────────────────────\n"
         f"│ 📸 Completed: <b>{photos}</b>\n"
         f"│ ❌ Failed/refunded: <b>{fails}</b>\n"
+        f"└─────────────────────────────"
+    )
+
+# ---------- SETTINGS INPUT HANDLERS ----------
+
+@router.message(AdminFSM.set_group)
+async def admin_set_group(msg: Message, state: FSMContext):
+    await state.clear()
+    raw = msg.text.strip()
+    if raw.lower() == "none":
+        await set_setting("group_url", "")
+        await set_setting("group_chat", "")
+        await msg.answer("✅ Group cleared.")
+    else:
+        url, chat = parse_group_identifier(raw)
+        await set_setting("group_url", url)
+        await set_setting("group_chat", chat)
+        # sanity check: can the bot actually see this group?
+        note = ""
+        gid = await get_group_for_check()
+        if gid is not None:
+            try:
+                await bot.get_chat_member(gid, ADMIN_ID)
+                note = "\n✅ Bot can check membership in this group."
+            except Exception as e:
+                note = (f"\n⚠️ Bot <b>cannot check</b> membership there "
+                        f"(<code>{html.escape(str(e)[:150])}</code>).\n"
+                        "Make the bot an <b>admin</b> in the group "
+                        "(Force Join will pass everyone until then).")
+        await msg.answer(f"✅ Group saved:\n<code>{url}</code>{note}")
+    await msg.answer(await settings_text(), reply_markup=settings_kb())
+
+@router.message(AdminFSM.set_whatsapp)
+async def admin_set_whatsapp(msg: Message, state: FSMContext):
+    await state.clear()
+    raw = msg.text.strip()
+    if raw.lower() == "none":
+        await set_setting("whatsapp", "")
+        await msg.answer("✅ WhatsApp button removed.")
+    elif raw.startswith("https://wa.me/") or raw.startswith("https://api.whatsapp.com/"):
+        await set_setting("whatsapp", raw)
+        await msg.answer(f"✅ WhatsApp support link saved:\n<code>{raw}</code>")
+    else:
+        await msg.answer("❌ Not a valid WhatsApp link!\n"
+                         "Use <code>https://wa.me/234XXXXXXXXXX</code> format.")
+    await msg.answer(await settings_text(), reply_markup=settings_kb())
+
+@router.message(AdminFSM.set_apikey)
+async def admin_set_apikey(msg: Message, state: FSMContext):
+    await state.clear()
+    raw = msg.text.strip()
+    if raw.lower() == "none":
+        await set_setting("api_key", "")
+        await msg.answer("✅ Cleared — using the API_KEY env variable again.")
+    else:
+        cleaned = clean_api_key(raw)
+        await set_setting("api_key", cleaned)
+        await msg.answer(
+            f"✅ API key updated! Starts with <code>{cleaned[:6]}…</code> "
+            f"({len(cleaned)} chars). Takes effect on the next photo.")
+    await msg.answer(await settings_text(), reply_markup=settings_kb())
+
+# ---------- FIND USER ----------
+
+@router.message(AdminFSM.look_user)
+async def admin_look_user(msg: Message, state: FSMContext):
+    await state.clear()
+    try:
+        uid = int(msg.text.strip().replace(" ", ""))
+    except Exception:
+        await msg.answer("❌ Send a numeric Telegram ID:")
+        return
+    u = await get_user(uid)
+    if not u:
+        await msg.answer(f"❌ User <code>{uid}</code> not found.")
+        return
+    await msg.answer(
+        "👤 <b>USER PROFILE</b>\n"
+        f"┌─────────────────────────────\n"
+        f"│ 🆔 ID: <code>{uid}</code>\n"
+        f"│ 🙋 Name: {html.escape(u.get('name', '—'))}\n"
+        f"│ ✈️ Username: @{html.escape(u.get('username') or '—')}\n"
+        f"│ 💎 Credits: <b>{u['credits']}</b>\n"
+        f"│ 📸 Photos: <b>{u.get('photos', 0)}</b>\n"
+        f"│ 📅 Joined: {u.get('joined', '—')}\n"
         f"└─────────────────────────────"
     )
 
@@ -1023,7 +1374,7 @@ async def admin_check(msg: Message, state: FSMContext):
         text += f"👤 Used by: <code>{d.get('used_by')}</code>\n🕒 Used at: {d.get('used_at')}"
     await msg.answer(text)
 
-# ---------- ADD CREDITS TO USER (admin-only path) ----------
+# ---------- ADD CREDITS TO USER ----------
 
 @router.message(AdminFSM.add_user_id)
 async def admin_add_uid(msg: Message, state: FSMContext):
@@ -1076,7 +1427,7 @@ async def admin_broadcast(msg: Message, state: FSMContext):
             sent += 1
         except Exception:
             failed += 1
-        await asyncio.sleep(0.05)  # flood-safe
+        await asyncio.sleep(0.05)
 
     await status.edit_text(f"📢 <b>Broadcast done!</b>\n✅ Sent: {sent} | ❌ Failed: {failed}")
 
@@ -1084,7 +1435,6 @@ async def admin_broadcast(msg: Message, state: FSMContext):
 
 @router.message(F.text)
 async def fallback(msg: Message, state: FSMContext):
-    """Users can type their activation code directly in chat."""
     code = normalize_code(msg.text.strip())
     if CODE_REGEX.match(code):
         await state.clear()
