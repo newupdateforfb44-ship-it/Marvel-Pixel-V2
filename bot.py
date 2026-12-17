@@ -4,6 +4,7 @@
 ║  Credits: 8 per activation code = 4 undresses        ║
 ║  Admin Panel • Unique Codes • Web Store Ready         ║
 ║  Force Join Group • WhatsApp Support • Live Settings  ║
+║  Concurrent-safe: 20+ simultaneous users supported    ║
 ╚══════════════════════════════════════════════════════╝
 """
 
@@ -70,8 +71,17 @@ CREDITS_PER_UNDRESS   = 2
 UNDRESSES_PER_CODE    = 4
 CREDITS_PER_CODE      = CREDITS_PER_UNDRESS * UNDRESSES_PER_CODE  # 8
 
-# ─── Job sweeper ───
-JOB_TIMEOUT_SECONDS = 600   # silent safety net
+# ─── Job lifecycle (all configurable via env, no code changes needed) ───
+# How long to wait before refunding a job with no result. The undress API
+# can occasionally take longer than this — those results are now handled as
+# "late results" and delivered with the refund reversed (see webhook handler).
+JOB_TIMEOUT_SECONDS   = int(os.getenv("JOB_TIMEOUT_SECONDS", "900"))   # 15 min
+# How long we keep "late result" records so a very delayed webhook is still
+# delivered to the user (refund gets reversed, user is charged once).
+LATE_JOB_TTL_SECONDS = int(os.getenv("LATE_JOB_TTL_SECONDS", str(3600 * 6)))
+# Max photo jobs sent to the undress API at the same time. Extra users are
+# queued automatically — protects the provider & avoids errors at 20+ users.
+MAX_CONCURRENT_JOBS   = int(os.getenv("MAX_CONCURRENT_JOBS", "30"))
 
 # ─── Activation codes ───
 CODE_PREFIX   = "MVP-"
@@ -101,6 +111,20 @@ r   = aioredis.from_url(
 )
 router = Router()
 dp.include_router(router)
+
+# ★ CONCURRENCY: limits how many undress API calls run at once.
+# Users beyond this limit are briefly queued — never rejected or errored.
+API_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+
+# ★ CONCURRENCY: registry of in-flight background tasks (prevents the
+# garbage collector from killing running tasks, and lets us shut down clean).
+_active_tasks = set()
+
+def spawn_task(coro):
+    task = asyncio.create_task(coro)
+    _active_tasks.add(task)
+    task.add_done_callback(_active_tasks.discard)
+    return task
 
 # Atomic code redemption — a code can NEVER be redeemed twice
 _REDEEM_LUA = """
@@ -135,12 +159,6 @@ class AdminFSM(StatesGroup):
     look_user     = State()
 
 # ═══════════════════════════ LIVE SETTINGS (Redis) ═══════════════════════════
-# These can be changed from the Admin Panel WITHOUT redeploying:
-#   settings:group_url    → public link to your tutorial/community group
-#   settings:group_chat  → @username or numeric ID (used for join checks)
-#   settings:force_join   → "1" = users MUST join before undressing
-#   settings:whatsapp     → wa.me link for customer support
-#   settings:api_key      → overrides the API_KEY env var
 
 async def get_setting(name: str, default: str = "") -> str:
     try:
@@ -152,30 +170,27 @@ async def set_setting(name: str, value: str):
     await r.set(f"settings:{name}", value)
 
 def parse_group_identifier(text: str) -> tuple:
-    """Accept a full URL / @username / plain username / numeric ID.
-    Returns (group_url, group_chat) where chat is what getChatMember accepts."""
+    """Accept a full URL / @username / plain username / numeric ID."""
     text = text.strip()
     if not text:
         return "", ""
     chat = text
     url = text
-    # Full URL: https://t.me/mygroup or https://t.me/+invitehash
     m = re.search(r"t\.me/(?:\+)?([^/?\s]+)", text)
     if m:
         ident = m.group(1)
         if text.find("/+") != -1:      # private invite link
-            url, chat = text, text    # can't check join via invite link alone
+            url, chat = text, text
         else:
             url, chat = f"https://t.me/{ident}", ident.lstrip("@")
     elif text.startswith("@"):
         chat = text[1:]
         url = f"https://t.me/{chat}"
-    if re.fullmatch(r"-?\d{5,}", chat):  # numeric id
+    if re.fullmatch(r"-?\d{5,}", chat):
         url, chat = text, int(chat)
     return url, str(chat)
 
 async def get_group_for_check():
-    """Returns something bot.get_chat_member accepts, or None."""
     ident = await get_setting("group_chat")
     if not ident:
         return None
@@ -184,12 +199,11 @@ async def get_group_for_check():
     return "@" + ident.lstrip("@")
 
 async def check_membership(uid: int) -> bool:
-    """True if user is a member of the group (or if check impossible/bot
-    isn't admin there → don't block the user)."""
+    """True if user is a member of the group (or if the check is
+    impossible / bot isn't admin → don't block the user)."""
     gid = await get_group_for_check()
     if gid is None:
         return True
-    # cached result (30 min) to avoid hammering the Telegram API
     cached = await r.get(f"joined:{uid}")
     if cached == "1":
         return True
@@ -197,8 +211,6 @@ async def check_membership(uid: int) -> bool:
         member = await bot.get_chat_member(gid, uid)
         ok = member.status in ("member", "administrator", "creator")
     except Exception:
-        # Bot can't check (not admin in group / private invite link) —
-        # never block paying users because of a config issue.
         return True
     if ok:
         await r.set(f"joined:{uid}", "1", ex=1800)
@@ -222,14 +234,13 @@ CANCEL_KB = ReplyKeyboardMarkup(
 )
 
 async def welcome_kb() -> InlineKeyboardMarkup:
-    """Buttons shown with /start — community group + WhatsApp support."""
     rows = []
     group_url = await get_setting("group_url")
     wa = await get_setting("whatsapp")
+    if wa:
+        rows.append([InlineKeyboardButton(text="💬 WhatsApp Support", url=wa)])
     if group_url:
         rows.append([InlineKeyboardButton(text="🎧 Join Our Community & Tutorials", url=group_url)])
-    if wa:
-        rows.insert(0, [InlineKeyboardButton(text="💬 WhatsApp Support", url=wa)])
     if not rows:
         return None
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -265,7 +276,7 @@ def admin_kb() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🔍 Check Code",      callback_data="adm:check"),
          InlineKeyboardButton(text="💳 Add Credits",    callback_data="adm:add")],
         [InlineKeyboardButton(text="👤 Find User",      callback_data="adm:lookuser"),
-         InlineKeyboardButton(text="📢 Broadcast",      callback_data="adm:broadcast")],
+         InlineKeyboardButton(text="📢 Broadcast",       callback_data="adm:broadcast")],
         [InlineKeyboardButton(text="⚙️ Settings",       callback_data="adm:settings")],
         [InlineKeyboardButton(text="🧪 Webhook Test",   callback_data="adm:test"),
          InlineKeyboardButton(text="🐞 Debug Info",     callback_data="adm:debug")],
@@ -274,11 +285,11 @@ def admin_kb() -> InlineKeyboardMarkup:
 def settings_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🎧 Set Group Link",  callback_data="adm:set_group"),
-         InlineKeyboardButton(text="🔒 Force Join: see status", callback_data="adm:toggle_force")],
+         InlineKeyboardButton(text="🔒 Force Join: toggle", callback_data="adm:toggle_force")],
         [InlineKeyboardButton(text="💬 Set WhatsApp",    callback_data="adm:set_whatsapp"),
          InlineKeyboardButton(text="🔑 Set API Key",     callback_data="adm:set_apikey")],
         [InlineKeyboardButton(text="📝 Show All Settings", callback_data="adm:show_settings")],
-        [InlineKeyboardButton(text="⬅️ Back to Panel",   callback_data="adm:stats")],
+        [InlineKeyboardButton(text="⬅️ Back to Panel",    callback_data="adm:stats")],
     ])
 
 def force_join_kb(group_url: str) -> InlineKeyboardMarkup:
@@ -334,9 +345,18 @@ async def add_credits(uid: int, amount: int, count_as_redeemed: bool = False):
         await r.hincrby("stats", "total_redeemed", amount)
 
 async def refund_undress(uid: int):
+    """Silent internal refund — never counts as 'redeemed'."""
     await add_credits(uid, CREDITS_PER_UNDRESS, count_as_redeemed=False)
     await r.hincrby("stats", "total_spent", -CREDITS_PER_UNDRESS)
     await r.incr("stats:photos_failed")
+
+async def reverse_refund_undress(uid: int):
+    """★ LATE RESULT: the user was refunded by the sweeper, but the result
+    finally arrived — so they DO get the photo. Re-deduct the credits so
+    the user is charged exactly once (result delivered = paid once)."""
+    await r.hincrby(f"user:{uid}", "credits", -CREDITS_PER_UNDRESS)
+    await r.hincrby("stats", "total_spent", CREDITS_PER_UNDRESS)
+    await r.decr("stats:photos_failed")
 
 async def _audit(text: str):
     try:
@@ -356,11 +376,10 @@ def clean_api_key(key: str) -> str:
 
 async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
     url = f"{API_BASE}/api/v1/photos/undress"
-    # ★ LIVE API KEY: uses the value from the Admin Settings panel if set,
-    # otherwise falls back to the API_KEY env var. No redeploy needed.
+    # LIVE API KEY: the Settings-panel value overrides the env var if set
     key = clean_api_key(await get_setting("api_key", API_KEY))
-    log.info(f"🌐 Undress API → POST {url} | key starts: {key[:15]}… "
-             f"(length={len(key)})")
+    log.info(f"🌐 Undress API → POST {url} | job {id_gen[:8]}… "
+             f"| key starts: {key[:15]}… (length={len(key)})")
 
     auth_variants = [
         {"Authorization": f"Bearer {key}"},
@@ -390,6 +409,7 @@ async def call_undress_api(photo_bytes: bytes, id_gen: str) -> tuple:
                     except Exception:
                         data = {"status": "error", "message": await resp.text()}
                     log.warning(f"🌐 API response: HTTP {resp.status} "
+                                f"| job {id_gen[:8]}… "
                                 f"| header: {list(headers)[0]} "
                                 f"| body: {str(data)[:300]}")
 
@@ -522,7 +542,20 @@ async def undress_result_handler(request: web.Request) -> web.Response:
     await _audit(f"matched job id_gen={id_gen!r}")
     log.info(f"📥 Webhook matched job: {id_gen!r}")
 
+    # Atomic GETDEL on the live job
     raw_job = await r.getdel(f"job:{id_gen}") if id_gen else None
+    late = False
+    # ★ LATE RESULT: job already expired & was refunded by the sweeper,
+    # but the result finally arrived → deliver it and reverse the refund,
+    # so the user is charged exactly once.
+    if not raw_job and id_gen:
+        raw_job = await r.getdel(f"job:late:{id_gen}")
+        if raw_job:
+            late = True
+            await _audit("late result matched — refund will be reversed")
+            log.warning(f"📥 LATE result for job {id_gen} — delivering & "
+                        "re-charging user")
+
     if not raw_job:
         await _audit(f"NO JOB FOUND for id_gen={id_gen!r}")
         log.warning(f"⚠️ No pending job found for webhook (id_gen={id_gen}).")
@@ -543,8 +576,12 @@ async def undress_result_handler(request: web.Request) -> web.Response:
 
     try:
         if status in ("failed", "error") or (not b64 and not img_url):
-            await refund_undress(user_id)
-            await _audit(f"REFUNDED — no image | keys={list(data.keys())}")
+            if late:
+                # Was refunded in good faith, and no image → nothing to undo.
+                await _audit("late result had no image — refund kept")
+            else:
+                await refund_undress(user_id)
+                await _audit(f"REFUNDED — no image | keys={list(data.keys())}")
             await cleanup_notice()
             await bot.send_message(
                 chat_id,
@@ -553,12 +590,16 @@ async def undress_result_handler(request: web.Request) -> web.Response:
         else:
             caption = ("✨ <b>Here is your result!</b> 😏\n\n"
                        "Send more photos anytime — press 📸 Undress Photo.")
+            if late:
+                caption = ("✨ <b>Your result is ready — sorry for the wait!</b> 😏\n\n"
+                           "Send more photos anytime — press 📸 Undress Photo.")
             if b64:
                 try:
                     img = _decode_b64(b64)
                 except Exception:
-                    await refund_undress(user_id)
-                    await _audit("REFUNDED — invalid base64 image")
+                    if not late:
+                        await refund_undress(user_id)
+                        await _audit("REFUNDED — invalid base64 image")
                     await cleanup_notice()
                     await bot.send_message(
                         chat_id,
@@ -577,14 +618,22 @@ async def undress_result_handler(request: web.Request) -> web.Response:
                 await bot.send_photo(chat_id,
                                      BufferedInputFile(img_bytes, filename="result.png"),
                                      caption=caption, reply_markup=MAIN_KB)
+
             await r.incr("stats:photos_done")
             await r.hincrby(f"user:{user_id}", "photos", 1)
-            await _audit("✅ RESULT DELIVERED to user")
+            if late:
+                # The sweeper already refunded — deliver the photo AND
+                # take the credits back so the user was charged exactly once.
+                await reverse_refund_undress(user_id)
+                await _audit("✅ LATE result delivered — refund reversed")
+            else:
+                await _audit("✅ RESULT DELIVERED to user")
             await cleanup_notice()
     except Exception as e:
         log.error(f"Result delivery failed: {e}")
         await _audit(f"EXCEPTION: {e}")
-        await refund_undress(user_id)
+        if not late:
+            await refund_undress(user_id)
         await cleanup_notice()
         try:
             await bot.send_message(chat_id, "❌ Delivery error — credits refunded. 💎")
@@ -593,25 +642,34 @@ async def undress_result_handler(request: web.Request) -> web.Response:
 
     return web.json_response({"ok": True})
 
-# ═════════════════ JOB TIMEOUT SWEEPER (auto-refund) ═════════════════
+# ═════════════════ JOB TIMEOUT SWEEPER ═════════════════════════
 
 async def job_sweeper():
-    log.info(f"⏰ Job sweeper started (silent auto-refund after "
-             f"{JOB_TIMEOUT_SECONDS // 60} min)")
+    """Silent safety net. When a job exceeds JOB_TIMEOUT_SECONDS:
+    1. Refund the user (they shouldn't wait forever).
+    2. Move the job to job:late:{id} — if the result STILL arrives later,
+       the webhook delivers it and reverses the refund automatically
+       (no free results, no double refunds, no lost results)."""
+    log.info(f"⏰ Job sweeper started | refund after {JOB_TIMEOUT_SECONDS // 60} min "
+             f"| late-results honored for {LATE_JOB_TTL_SECONDS // 3600}h "
+             f"| max concurrent jobs: {MAX_CONCURRENT_JOBS}")
     while True:
         try:
             cutoff = int(time.time()) - JOB_TIMEOUT_SECONDS
             expired = await r.zrangebyscore("jobs:pending", 0, cutoff)
             for id_gen in expired:
+                # Atomic GETDEL — only ONE of {webhook, sweeper} claims the job
                 raw_job = await r.getdel(f"job:{id_gen}")
                 await r.zrem("jobs:pending", id_gen)
                 if not raw_job:
                     continue
+                # Keep the record for late delivery
+                await r.set(f"job:late:{id_gen}", raw_job, ex=LATE_JOB_TTL_SECONDS)
                 job = json.loads(raw_job)
 
                 await refund_undress(job["user_id"])
                 log.warning(f"⏰ Job {id_gen} timed out — refunded user "
-                            f"{job['user_id']}")
+                            f"{job['user_id']}, watching for late result")
                 try:
                     await bot.delete_message(job["chat_id"], job["notice_id"])
                 except Exception:
@@ -631,12 +689,22 @@ async def job_sweeper():
 
 # ═══════════════════════════ USER PANEL ═══════════════════════════
 
+WELCOME = (
+    "👋 <b>Welcome to Ultimate Undress Bot!</b>\n\n"
+    "✨ Transform your photos with AI magic.\n\n"
+    "💵 <b>Pricing:</b>\n"
+    f"• 1 Undress = <b>{CREDITS_PER_UNDRESS} credits</b>\n"
+    f"• 1 Activation Code = <b>{CREDITS_PER_CODE} credits</b> "
+    f"(<b>{UNDRESSES_PER_CODE} undresses</b>)\n\n"
+    "💎 Get your activation code from the Recharge Center!"
+)
+
 @router.message(CommandStart())
 async def cmd_start(msg: Message, state: FSMContext):
     await state.clear()
     await register_user(msg)
-    kb = await welcome_kb()
     await msg.answer(WELCOME, reply_markup=MAIN_KB)
+    kb = await welcome_kb()
     if kb:
         await msg.answer(
             "🎉 <b>Quick start:</b>\n"
@@ -647,16 +715,6 @@ async def cmd_start(msg: Message, state: FSMContext):
             "or chat with us directly:",
             reply_markup=kb,
         )
-
-WELCOME = (
-    "👋 <b>Welcome to Ultimate Undress Bot!</b>\n\n"
-    "✨ Transform your photos with AI magic.\n\n"
-    "💵 <b>Pricing:</b>\n"
-    f"• 1 Undress = <b>{CREDITS_PER_UNDRESS} credits</b>\n"
-    f"• 1 Activation Code = <b>{CREDITS_PER_CODE} credits</b> "
-    f"(<b>{UNDRESSES_PER_CODE} undresses</b>)\n\n"
-    "💎 Get your activation code from the Recharge Center!"
-)
 
 @router.message(F.text == "ℹ️ Help")
 async def cmd_help(msg: Message):
@@ -678,25 +736,25 @@ async def cmd_help(msg: Message):
     await msg.answer(text)
     kb = community_kb(group_url, wa)
     if kb:
-        await msg.answer("🎧 <b>Tutorials & Community:</b>\n"
+        await msg.answer("🎧 <b>Tutorials &amp; Community:</b>\n"
                          "Join our group for guides, tips and support. "
                          "Or reach us instantly on WhatsApp 👇",
                          reply_markup=kb)
 
 @router.message(F.text == "🎧 Community")
 async def cmd_community(msg: Message, state: FSMContext):
-    """Community/tutorial hub — group and WhatsApp in one place."""
     await state.clear()
     group_url = await get_setting("group_url")
     wa = await get_setting("whatsapp")
     kb = community_kb(group_url, wa)
     if kb:
-        text = ("🎧 <b>COMMUNITY &amp; SUPPORT</b>\n\n"
-                "• 📚 Step-by-step tutorials\n"
-                "• 💡 Tips for the best results\n"
-                "• 🛟 Help from admins and members\n\n"
-                "👇 Tap a button below:")
-        await msg.answer(text, reply_markup=kb)
+        await msg.answer(
+            "🎧 <b>COMMUNITY &amp; SUPPORT</b>\n\n"
+            "• 📚 Step-by-step tutorials\n"
+            "• 💡 Tips for the best results\n"
+            "• 🛟 Help from admins and members\n\n"
+            "👇 Tap a button below:",
+            reply_markup=kb)
     else:
         await msg.answer(
             "🎧 <b>Community &amp; Support</b>\n\n"
@@ -711,7 +769,8 @@ async def cmd_ping(msg: Message):
         redis_ok = False
     await msg.answer(
         f"🏓 pong\n"
-        f"Redis: {'✅ ok' if redis_ok else '❌ DOWN/TIMEOUT'}")
+        f"Redis: {'✅ ok' if redis_ok else '❌ DOWN/TIMEOUT'}\n"
+        f"Active background jobs: <b>{len(_active_tasks)}</b>")
 
 # ─── CANCEL (registered BEFORE state handlers) ───
 
@@ -725,20 +784,17 @@ async def cancel_any(msg: Message, state: FSMContext):
         reply_markup=MAIN_KB,
     )
 
-# ---------- UNDRESS FLOW (with optional FORCE JOIN gate) ----------
+# ---------- UNDRESS FLOW (concurrency-safe) ----------
 
-async def ensure_joined(msg_or_cb, user_id: int, chat_id: int, state: FSMContext) -> bool:
-    """Returns True if the user may continue (member / not enforced).
-    If forced and not a member, shows the join message."""
+async def ensure_joined(uid: int, chat_id: int) -> bool:
     force = await get_setting("force_join", "0") == "1"
     if not force:
         return True
     group_url = await get_setting("group_url")
     if not group_url:
-        return True   # no group configured → don't block
-    if await check_membership(user_id):
         return True
-    # not a member yet → show join gate
+    if await check_membership(uid):
+        return True
     await bot.send_message(
         chat_id,
         "🎧 <b>One quick thing first!</b>\n\n"
@@ -763,8 +819,7 @@ async def start_undress(msg: Message, state: FSMContext):
             reply_markup=MAIN_KB,
         )
         return
-    # Force-join gate
-    if not await ensure_joined(msg, msg.from_user.id, msg.chat.id, state):
+    if not await ensure_joined(msg.from_user.id, msg.chat.id):
         return
     await state.set_state(UserFSM.waiting_photo)
     await msg.answer(
@@ -776,14 +831,16 @@ async def start_undress(msg: Message, state: FSMContext):
 
 @router.callback_query(F.data == "user:checkjoin")
 async def check_join_btn(cb: CallbackQuery, state: FSMContext):
-    """User pressed 'I've Joined' — re-check membership, then prompt for photo."""
     await cb.answer()
     if await check_membership(cb.from_user.id):
-        await cb.message.delete()
+        try:
+            await cb.message.delete()
+        except Exception:
+            pass
         user = await get_user(cb.from_user.id)
         if user is None or user["credits"] < CREDITS_PER_UNDRESS:
             await cb.message.answer(
-                f"🎉 <b>Welcome to the community!</b>\n\n"
+                "🎉 <b>Welcome to the community!</b>\n\n"
                 "You're all set — now press 💎 <b>Recharge Credits</b> to "
                 "get some credits first! 😊",
                 reply_markup=MAIN_KB)
@@ -799,10 +856,69 @@ async def check_join_btn(cb: CallbackQuery, state: FSMContext):
             "🤔 You haven't joined the group yet — join first, then tap again!",
             show_alert=True)
 
+# ★ CONCURRENCY: the slow undress-API call runs here as a background
+# task, so the handler returns immediately and OTHER USERS are never kept
+# waiting. This is what makes 20+ simultaneous users work smoothly.
+async def _run_undress_job(uid: int, chat_id: int, notice_id: int,
+                           photo_bytes: bytes, id_gen: str):
+    try:
+        # Save the job FIRST (before the API call) so a super-fast webhook
+        # can never arrive before the job exists in Redis.
+        await r.set(f"job:{id_gen}", json.dumps({
+            "chat_id": chat_id,
+            "user_id": uid,
+            "notice_id": notice_id,
+            "ts": int(time.time()),
+        }), ex=7200 + LATE_JOB_TTL_SECONDS)
+        await r.zadd("jobs:pending", {id_gen: int(time.time())})
+
+        async with API_SEMAPHORE:   # cap simultaneous API calls (queue extras)
+            ok, resp = await call_undress_api(photo_bytes, id_gen)
+
+        if not ok:
+            # Roll everything back atomically-ish
+            await r.delete(f"job:{id_gen}")
+            await r.zrem("jobs:pending", id_gen)
+            await refund_undress(uid)
+            await _audit(f"API error job {id_gen[:8]} — refunded user {uid}")
+            try:
+                http_status = resp.get("_http_status", "?")
+                await bot.edit_message_text(
+                    f"❌ <b>Oops, something went wrong (HTTP {http_status})</b>\n"
+                    "Your credits were returned — please try again! 💎",
+                    chat_id, notice_id)
+            except Exception:
+                pass
+            return
+
+        try:
+            await bot.edit_message_text(
+                "🪄 <b>Magic in progress…</b>\n\n"
+                "😌 Sit back and relax — your result usually arrives within a minute.\n"
+                "I'll send it right here when it's ready! ✨",
+                chat_id, notice_id)
+        except Exception:
+            pass
+    except Exception as e:
+        log.error(f"Background undress job {id_gen} failed: {e}")
+        await _audit(f"BG JOB EXCEPTION: {e}")
+        try:
+            await r.delete(f"job:{id_gen}")
+            await r.zrem("jobs:pending", id_gen)
+        except Exception:
+            pass
+        await refund_undress(uid)
+        try:
+            await bot.edit_message_text(
+                "❌ Something went wrong — credits were returned. Please try again! 💎",
+                chat_id, notice_id)
+        except Exception:
+            pass
+
 @router.message(UserFSM.waiting_photo, F.photo)
 async def process_photo(msg: Message, state: FSMContext):
     uid = msg.from_user.id
-    user = await register_user(msg)
+    user = await get_user(uid) or await register_user(msg)
 
     if user["credits"] < CREDITS_PER_UNDRESS:
         await state.clear()
@@ -811,6 +927,7 @@ async def process_photo(msg: Message, state: FSMContext):
 
     notice = await msg.answer("📸 <b>Got it!</b> Working on your photo…")
 
+    # Deduct credits FIRST — refunded silently on any failure
     await r.hincrby(f"user:{uid}", "credits", -CREDITS_PER_UNDRESS)
     await r.hincrby("stats", "total_spent", CREDITS_PER_UNDRESS)
 
@@ -824,31 +941,11 @@ async def process_photo(msg: Message, state: FSMContext):
             "❌ Couldn't download your photo. Please try again! 💎 (credits returned)")
         return
 
+    # ★ Spawn the slow API call as a background task → handler returns
+    # instantly → other users' messages are processed without delay.
     id_gen = uuid.uuid4().hex
-    ok, resp = await call_undress_api(photo_bytes, id_gen)
-
-    if not ok:
-        await refund_undress(uid)
-        http_status = resp.get("_http_status", "?")
-        await notice.edit_text(
-            f"❌ <b>Oops, something went wrong (HTTP {http_status})</b>\n"
-            "Your credits were returned — please try again! 💎"
-        )
-        return
-
-    await r.set(f"job:{id_gen}", json.dumps({
-        "chat_id": msg.chat.id,
-        "user_id": uid,
-        "notice_id": notice.message_id,
-        "ts": int(time.time()),
-    }), ex=7200)
-    await r.zadd("jobs:pending", {id_gen: int(time.time())})
-
-    await notice.edit_text(
-        "🪄 <b>Magic in progress…</b>\n\n"
-        "😌 Sit back and relax — your result usually arrives within a minute.\n"
-        "I'll send it right here when it's ready! ✨"
-    )
+    spawn_task(_run_undress_job(uid, msg.chat.id, notice.message_id,
+                                photo_bytes, id_gen))
     await state.clear()
 
 @router.message(UserFSM.waiting_photo)
@@ -976,7 +1073,7 @@ async def profile(msg: Message):
         "👤 <b>My Profile</b>\n\n"
         f"🆔 ID: <code>{uid}</code>\n"
         f"💎 Credits: <b>{user['credits']}</b> "
-        f"(≈ {ndresses} undresses)\n"
+        f"(≈ {ndresses if ndresses >= 0 else 0} undresses)\n"
         f"📸 Photos processed: <b>{photos_done}</b>\n"
         f"📅 Registered: <b>{user.get('joined', '—')}</b>"
     )
@@ -1017,6 +1114,8 @@ async def admin_dashboard_text() -> str:
         f"│ 👥 Users: <b>{users}</b>\n"
         f"│ 💎 Credits circulating: <b>{circulating}</b>\n"
         f"│ ⏳ Jobs in progress: <b>{pending}</b>\n"
+        f"│ ⚙️ Background tasks: <b>{len(_active_tasks)}</b> "
+        f"/ {MAX_CONCURRENT_JOBS} max\n"
         f"├─────────────────────────────\n"
         f"│ 📸 Completed: <b>{photos_done}</b>   "
         f"❌ Failed: <b>{photos_fail}</b>\n"
@@ -1042,6 +1141,8 @@ async def settings_text() -> str:
         f"│ 🔒 Force join: <b>{'ON — users MUST join' if force else 'OFF — optional'}</b>\n"
         f"│ 💬 WhatsApp: <code>{html.escape(wa)}</code>\n"
         f"│ 🔑 API key: <b>{key_status}</b>\n"
+        f"│ ⏱ Refund timeout: <b>{JOB_TIMEOUT_SECONDS // 60} min</b> (env)\n"
+        f"│ ♻️ Max concurrent jobs: <b>{MAX_CONCURRENT_JOBS}</b> (env)\n"
         "└─────────────────────────────\n\n"
         "👇 <b>Change anything below:</b>"
     )
@@ -1060,7 +1161,7 @@ async def show_debug(m: Message):
         f"📋 Webhook Content-Type: <code>{html.escape(ctype) if ctype else '(never received)'}</code>\n\n"
         f"📤 Last API response:\n<code>{html.escape(last_api or '(none)')[:800]}</code>\n\n"
         f"📥 Last webhook payload:\n<code>{html.escape(last_hook or '(none)')[:1200]}</code>\n\n"
-        f"⏳ Pending jobs: <b>{pending}</b>",
+        f"⏳ Pending jobs: <b>{pending}</b> | Active tasks: <b>{len(_active_tasks)}</b>",
         disable_web_page_preview=True,
     )
 
@@ -1122,6 +1223,9 @@ async def cmd_testcb(msg: Message):
         return
     await run_webhook_test(msg)
 
+async def testcb_from_panel(m: Message):
+    await run_webhook_test(m)
+
 # ---------- ADMIN BUTTONS ----------
 
 @router.callback_query(F.data.startswith("adm:"))
@@ -1138,11 +1242,9 @@ async def admin_actions(cb: CallbackQuery, state: FSMContext):
     elif action == "debug":
         await show_debug(cb.message)
     elif action == "test":
-        await run_webhook_test(cb.message)
-    elif action == "settings":
+        await testcb_from_panel(cb.message)
+    elif action in ("settings", "show_settings"):
         await state.clear()
-        await cb.message.answer(await settings_text(), reply_markup=settings_kb())
-    elif action == "show_settings":
         await cb.message.answer(await settings_text(), reply_markup=settings_kb())
 
     elif action == "set_group":
@@ -1162,8 +1264,7 @@ async def admin_actions(cb: CallbackQuery, state: FSMContext):
         await set_setting("force_join", new)
         state_txt = "🔒 <b>ON</b> — users MUST join the group before undressing" \
                     if new == "1" else "🔓 <b>OFF</b> — joining is optional"
-        await cb.message.answer(
-            f"✅ Force join is now: {state_txt}")
+        await cb.message.answer(f"✅ Force join is now: {state_txt}")
         await cb.message.answer(await settings_text(), reply_markup=settings_kb())
 
     elif action == "set_whatsapp":
@@ -1223,7 +1324,7 @@ async def admin_usage(m: Message):
         f"│ 💰 In circulation: <b>{circulating}</b>\n"
         f"├─────────────────────────────\n"
         f"│ 📸 Completed: <b>{photos}</b>\n"
-        f"│ ❌ Failed/refunded: <b>{fails}</b>\n"
+        f"│ ❌ Failed/refunded: <b>{max(int(fails), 0)}</b>\n"
         f"└─────────────────────────────"
     )
 
@@ -1241,7 +1342,6 @@ async def admin_set_group(msg: Message, state: FSMContext):
         url, chat = parse_group_identifier(raw)
         await set_setting("group_url", url)
         await set_setting("group_chat", chat)
-        # sanity check: can the bot actually see this group?
         note = ""
         gid = await get_group_for_check()
         if gid is not None:
@@ -1251,8 +1351,7 @@ async def admin_set_group(msg: Message, state: FSMContext):
             except Exception as e:
                 note = (f"\n⚠️ Bot <b>cannot check</b> membership there "
                         f"(<code>{html.escape(str(e)[:150])}</code>).\n"
-                        "Make the bot an <b>admin</b> in the group "
-                        "(Force Join will pass everyone until then).")
+                        "Make the bot an <b>admin</b> in the group.")
         await msg.answer(f"✅ Group saved:\n<code>{url}</code>{note}")
     await msg.answer(await settings_text(), reply_markup=settings_kb())
 
@@ -1475,9 +1574,16 @@ async def main():
 
     await bot.delete_webhook(drop_pending_updates=True)
     log.info("🤖 Bot polling started…")
+    log.info(f"⚙️ Concurrency: max {MAX_CONCURRENT_JOBS} simultaneous undress jobs | "
+             f"refund timeout {JOB_TIMEOUT_SECONDS // 60} min | "
+             f"late results honored {LATE_JOB_TTL_SECONDS // 3600}h")
     try:
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
     finally:
+        # Let in-flight background jobs finish gracefully (up to 3 min)
+        if _active_tasks:
+            log.info(f"⏳ Waiting for {len(_active_tasks)} background jobs…")
+            done, pending = await asyncio.wait(_active_tasks, timeout=180)
         await runner.cleanup()
         await r.close()
 
