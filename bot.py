@@ -4,7 +4,8 @@
 ║  Credits: 8 per activation code = 4 undresses        ║
 ║  Admin Panel • Unique Codes • Web Store Ready         ║
 ║  Force Join Group • WhatsApp Support • Live Settings  ║
-║  Concurrent-safe: 20+ simultaneous users supported    ║
+║  Giveaway Rounds • One Redemption Per User Per Round   ║
+║  Concurrent-safe: 20+ simultaneous users supported     ║
 ╚══════════════════════════════════════════════════════╝
 """
 
@@ -72,15 +73,8 @@ UNDRESSES_PER_CODE    = 4
 CREDITS_PER_CODE      = CREDITS_PER_UNDRESS * UNDRESSES_PER_CODE  # 8
 
 # ─── Job lifecycle (all configurable via env, no code changes needed) ───
-# How long to wait before refunding a job with no result. The undress API
-# can occasionally take longer than this — those results are now handled as
-# "late results" and delivered with the refund reversed (see webhook handler).
 JOB_TIMEOUT_SECONDS   = int(os.getenv("JOB_TIMEOUT_SECONDS", "900"))   # 15 min
-# How long we keep "late result" records so a very delayed webhook is still
-# delivered to the user (refund gets reversed, user is charged once).
 LATE_JOB_TTL_SECONDS = int(os.getenv("LATE_JOB_TTL_SECONDS", str(3600 * 6)))
-# Max photo jobs sent to the undress API at the same time. Extra users are
-# queued automatically — protects the provider & avoids errors at 20+ users.
 MAX_CONCURRENT_JOBS   = int(os.getenv("MAX_CONCURRENT_JOBS", "30"))
 
 # ─── Activation codes ───
@@ -113,11 +107,9 @@ router = Router()
 dp.include_router(router)
 
 # ★ CONCURRENCY: limits how many undress API calls run at once.
-# Users beyond this limit are briefly queued — never rejected or errored.
 API_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 
-# ★ CONCURRENCY: registry of in-flight background tasks (prevents the
-# garbage collector from killing running tasks, and lets us shut down clean).
+# ★ CONCURRENCY: registry of in-flight background tasks.
 _active_tasks = set()
 
 def spawn_task(coro):
@@ -126,11 +118,26 @@ def spawn_task(coro):
     task.add_done_callback(_active_tasks.discard)
     return task
 
-# Atomic code redemption — a code can NEVER be redeemed twice
+# Atomic code redemption — a code can NEVER be redeemed twice.
+# Return codes:
+#   number  → success, amount of credits granted
+#   -1      → this individual code was already used
+#   -2      → GIVEAWAY: this user already redeemed from this giveaway round
+# The check + marking is fully atomic, so simultaneous redemptions of the
+# same code (or the same user hitting two codes of one round at once)
+# can never both succeed.
 _REDEEM_LUA = """
 local used = redis.call('HGET', KEYS[1], 'used')
 if used == '1' then return -1 end
 local credits = tonumber(redis.call('HGET', KEYS[1], 'credits'))
+local gid = redis.call('HGET', KEYS[1], 'giveaway')
+if gid and gid ~= '' then
+    local redeemers = 'giveaway:' .. gid .. ':redeemers'
+    if redis.call('SISMEMBER', redeemers, ARGV[1]) == 1 then
+        return -2
+    end
+    redis.call('SADD', redeemers, ARGV[1])
+end
 redis.call('HSET', KEYS[1],
            'used', '1',
            'used_by', ARGV[1],
@@ -149,6 +156,8 @@ class UserFSM(StatesGroup):
 class AdminFSM(StatesGroup):
     gen_credits   = State()
     gen_amount    = State()
+    give_credits  = State()   # ★ GIVEAWAY: credit value per code
+    give_amount   = State()   # ★ GIVEAWAY: number of codes in the round
     check_code    = State()
     add_user_id   = State()
     add_amount    = State()
@@ -273,6 +282,8 @@ def admin_kb() -> InlineKeyboardMarkup:
          InlineKeyboardButton(text="📈 Usage Report",   callback_data="adm:usage")],
         [InlineKeyboardButton(text="➕ Generate Codes", callback_data="adm:gen"),
          InlineKeyboardButton(text="⚡ Quick 8💎 Code", callback_data="adm:quickgen")],
+        [InlineKeyboardButton(text="🎁 Giveaway Codes",  callback_data="adm:giveaway"),
+         InlineKeyboardButton(text="📋 Active Giveaways", callback_data="adm:givelist")],
         [InlineKeyboardButton(text="🔍 Check Code",      callback_data="adm:check"),
          InlineKeyboardButton(text="💳 Add Credits",    callback_data="adm:add")],
         [InlineKeyboardButton(text="👤 Find User",      callback_data="adm:lookuser"),
@@ -364,6 +375,65 @@ async def _audit(text: str):
                     f"[{datetime.now().strftime('%H:%M:%S')}] {html.escape(text)}")
     except Exception as e:
         log.error(f"audit failed: {e}")
+
+# ═══════════════════════════ GIVEAWAYS ═══════════════════════════
+
+async def create_giveaway(credits: int, amount: int) -> tuple:
+    """Create a giveaway round: N codes, each worth `credits`.
+    Each Telegram user can redeem at most ONE code from this round
+    (enforced atomically by _REDEEM_LUA)."""
+    gid = await r.incr("giveaway:counter")
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    await r.hset(f"giveaway:{gid}", mapping={
+        "credits": credits,
+        "created": now,
+        "amount": amount,
+    })
+    codes = []
+    for _ in range(amount):
+        code = await generate_unique_code()
+        await r.sadd("codes:all", code)
+        await r.sadd(f"giveaway:{gid}:codes", code)
+        await r.hset(f"code:{code}", mapping={
+            "credits": credits,
+            "used": "0",
+            "created": now,
+            "giveaway": str(gid),   # ★ links code to this giveaway round
+        })
+        codes.append(code)
+    return gid, codes
+
+async def giveaways_text() -> str:
+    """Overview of the most recent giveaway rounds for the admin."""
+    try:
+        counter = int(await r.get("giveaway:counter") or 0)
+    except Exception:
+        counter = 0
+    if counter == 0:
+        return ("🎁 <b>No giveaways created yet.</b>\n"
+                "Use 🎁 Giveaway Codes in the panel to create one!")
+    lines = []
+    for gid in range(max(1, counter - 9), counter + 1):  # last 10 rounds
+        g = await r.hgetall(f"giveaway:{gid}")
+        if not g:
+            continue
+        try:
+            total = await r.scard(f"giveaway:{gid}:codes")
+            redeemers = await r.scard(f"giveaway:{gid}:redeemers")
+        except Exception:
+            continue
+        remaining = max(total - redeemers, 0)
+        lines.append(
+            f"🎁 <b>Giveaway #{gid}</b> — {g.get('credits')} 💎 per code\n"
+            f"📅 {g.get('created', '—')} | 🎟 Codes: <b>{total}</b> | "
+            f"👤 Redeemed by: <b>{redeemers}</b> | "
+            f"{'🟢 Left' if remaining else '🔴 Over'}: <b>{remaining}</b>")
+    if not lines:
+        return "🎁 <b>No giveaway data found.</b>"
+    return ("🎁 <b>GIVEAWAY ROUNDS</b>\n┌─────────────────────────────\n"
+            + "\n├─────────────────────────────\n".join(lines)
+            + "\n└─────────────────────────────\n\n"
+              "🎁 Each user can redeem <b>only ONE code per round</b>.")
 
 # ═══════════════════════════ UNDRESS API ═══════════════════════════
 
@@ -642,7 +712,7 @@ async def undress_result_handler(request: web.Request) -> web.Response:
 
     return web.json_response({"ok": True})
 
-# ═════════════════ JOB TIMEOUT SWEEPER ═════════════════════════
+# ═══════════════ JOB TIMEOUT SWEEPER ═════════════════════════
 
 async def job_sweeper():
     """Silent safety net. When a job exceeds JOB_TIMEOUT_SECONDS:
@@ -1014,7 +1084,9 @@ async def redeem_code(msg: Message, state: FSMContext):
     await do_redeem(msg, normalize_code(raw))
 
 async def do_redeem(msg: Message, code: str):
-    """The ONLY way users can gain credits: a REAL code you generated."""
+    """The ONLY way users can gain credits: a REAL code you generated.
+    Works for both normal codes and giveaway codes (giveaway codes are
+    limited to one redemption per user per giveaway round)."""
     uid = msg.from_user.id
 
     if not CODE_REGEX.match(code):
@@ -1032,31 +1104,69 @@ async def do_redeem(msg: Message, code: str):
             reply_markup=MAIN_KB)
         return
 
-    credits = await redeem_script(
-        keys=[f"code:{code}"],
-        args=[str(uid), datetime.now().strftime("%Y-%m-%d %H:%M")],
-    )
-    if credits in (-1, None):
+    try:
+        result = await redeem_script(
+            keys=[f"code:{code}"],
+            args=[str(uid), datetime.now().strftime("%Y-%m-%d %H:%M")],
+        )
+    except Exception as e:
+        log.error(f"Redeem script failed for {code}: {e}")
+        await msg.answer(
+            "❌ Something went wrong — please try again in a moment.",
+            reply_markup=MAIN_KB)
+        return
+
+    # ★ GIVEAWAY: this user already redeemed from this giveaway round
+    if result == -2:
+        await msg.answer(
+            "🎁 <b>Giveaway limit reached!</b>\n\n"
+            "You already redeemed a code from <b>this giveaway</b> — "
+            "it's <b>one code per person</b> 😊\n"
+            "Save the next one for another lucky member!",
+            reply_markup=MAIN_KB,
+        )
+        return
+    # Individual code already used by someone
+    if result in (-1, None):
         await msg.answer("❌ This code was <b>already used</b>!", reply_markup=MAIN_KB)
         return
-    credits = int(credits)
+    credits = int(result)
 
     await add_credits(uid, credits, count_as_redeemed=True)
     user = await get_user(uid)
+
+    # Get giveaway id (if any) for the admin notification
+    try:
+        gid = await r.hget(f"code:{code}", "giveaway") or ""
+    except Exception:
+        gid = ""
+    # Find remaining codes in the round for a live status line
+    gtxt = f" (Giveaway #{gid})" if gid else ""
+    gstat = ""
+    if gid:
+        try:
+            total = await r.scard(f"giveaway:{gid}:codes")
+            redeemers = await r.scard(f"giveaway:{gid}:redeemers")
+            remaining = max(total - redeemers, 0)
+            gstat = (f"\n🎁 Giveaway #{gid}: <b>{remaining}</b> of "
+                     f"<b>{total}</b> codes still available")
+        except Exception:
+            pass
 
     await msg.answer(
         "🎉 <b>CODE REDEEMED SUCCESSFULLY!</b>\n\n"
         f"🔑 Code: <code>{code}</code>\n"
         f"💎 Added: <b>+{credits} credits</b> "
         f"({credits // CREDITS_PER_UNDRESS} undresses)\n"
-        f"💳 New balance: <b>{user['credits']} credits</b>\n\n"
-        "Ready? Press 📸 <b>Undress Photo</b>!",
+        f"💳 New balance: <b>{user['credits']} credits</b>"
+        + gstat +
+        "\n\nReady? Press 📸 <b>Undress Photo</b>!",
         reply_markup=MAIN_KB,
     )
 
     try:
         await bot.send_message(ADMIN_ID,
-            f"🔑 <b>Code redeemed</b>\n<code>{code}</code> ({credits} 💎)\n"
+            f"🔑 <b>Code redeemed</b>{gtxt}\n<code>{code}</code> ({credits} 💎)\n"
             f"👤 {msg.from_user.mention} (<code>{uid}</code>)")
     except Exception:
         pass
@@ -1300,6 +1410,19 @@ async def admin_actions(cb: CallbackQuery, state: FSMContext):
             f"⚡ <b>Quick code generated!</b> ({CREDITS_PER_CODE} 💎)\n\n"
             f"<code>{code}</code>"
         )
+
+    # ★ GIVEAWAY ACTIONS ★
+    elif action == "giveaway":
+        await state.set_state(AdminFSM.give_credits)
+        await cb.message.answer(
+            "🎁 <b>Create Giveaway — Step 1/2</b>\n\n"
+            f"Enter the <b>credit amount</b> each code will hold\n"
+            f"(default: <b>{CREDITS_PER_CODE}</b> = {UNDRESSES_PER_CODE} undresses):\n\n"
+            "⚠️ Each user can redeem <b>only ONE code</b> from a giveaway round.")
+    elif action == "givelist":
+        await state.clear()
+        await cb.message.answer(await giveaways_text())
+
     elif action == "check":
         await state.set_state(AdminFSM.check_code)
         await cb.message.answer("🔍 Send me the activation code to check:")
@@ -1451,6 +1574,57 @@ async def admin_gen_amount(msg: Message, state: FSMContext):
         + "\n".join(f"<code>{c}</code>" for c in codes)
     )
 
+# ---------- GIVEAWAY FLOW ----------
+
+@router.message(AdminFSM.give_credits)
+async def admin_give_credits(msg: Message, state: FSMContext):
+    try:
+        credits = int(msg.text.strip())
+        assert credits > 0
+    except Exception:
+        await msg.answer("❌ Enter a valid positive number!")
+        return
+    await state.update_data(give_credits=credits)
+    await state.set_state(AdminFSM.give_amount)
+    await msg.answer(
+        f"✅ Each giveaway code = <b>{credits} credits</b> "
+        f"({credits // CREDITS_PER_UNDRESS} undresses)\n\n"
+        "➕ <b>Step 2/2:</b> How many codes for this giveaway? (1–100)\n"
+        "➡️ That's how many <b>different users</b> can win one each."
+    )
+
+@router.message(AdminFSM.give_amount)
+async def admin_give_amount(msg: Message, state: FSMContext):
+    try:
+        amount = int(msg.text.strip())
+        assert 0 < amount <= 100
+    except Exception:
+        await msg.answer("❌ Enter a number between 1 and 100!")
+        return
+    data = await state.get_data()
+    credits = data["give_credits"]
+    await state.clear()
+
+    try:
+        gid, codes = await create_giveaway(credits, amount)
+    except Exception as e:
+        log.error(f"Giveaway creation failed: {e}")
+        await msg.answer("❌ Failed to create giveaway — please try again.")
+        return
+
+    await msg.answer(
+        f"🎉 <b>GIVEAWAY #{gid} CREATED!</b>\n"
+        f"💎 Each code: <b>{credits} credits</b> "
+        f"({credits // CREDITS_PER_UNDRESS} undresses)\n"
+        f"🎟 Codes: <b>{amount}</b> → <b>{amount} winners</b> "
+        f"(one code per user)\n\n"
+        "⚠️ Reminder: a user who redeems one of these codes "
+        "<b>cannot redeem another</b> from this same round.\n\n"
+        "👇 Copy &amp; share these codes (e.g. in your community group):"
+    )
+    # Send codes in a separate message for easy copy-paste
+    await msg.answer("\n".join(f"<code>{c}</code>" for c in codes))
+
 # ---------- CHECK CODE ----------
 
 @router.message(AdminFSM.check_code)
@@ -1469,6 +1643,8 @@ async def admin_check(msg: Message, state: FSMContext):
         f"📌 Status: <b>{status}</b>\n"
         f"📅 Created: {d.get('created', '—')}\n"
     )
+    if d.get("giveaway"):
+        text += f"🎁 Giveaway: <b>#{d['giveaway']}</b> (one code per user per round)\n"
     if d.get("used") == "1":
         text += f"👤 Used by: <code>{d.get('used_by')}</code>\n🕒 Used at: {d.get('used_at')}"
     await msg.answer(text)
@@ -1577,6 +1753,7 @@ async def main():
     log.info(f"⚙️ Concurrency: max {MAX_CONCURRENT_JOBS} simultaneous undress jobs | "
              f"refund timeout {JOB_TIMEOUT_SECONDS // 60} min | "
              f"late results honored {LATE_JOB_TTL_SECONDS // 3600}h")
+    log.info("🎁 Giveaway system active — one redemption per user per round")
     try:
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
     finally:
